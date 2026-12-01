@@ -1,0 +1,812 @@
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
+
+/* =========================================================
+   Utilità
+   ========================================================= */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const EUR = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR', useGrouping: 'always' });
+const EUR0 = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0, useGrouping: 'always' });
+const NUM = new Intl.NumberFormat('it-IT', { maximumFractionDigits: 8 });
+const fmt = (n) => EUR.format(Math.round((n || 0) * 100) / 100);
+const fmt0 = (n) => EUR0.format(Math.round(n || 0));
+const pct = (n) => `${n >= 0 ? '+' : ''}${(Math.round(n * 10) / 10).toLocaleString('it-IT')}%`;
+const round2 = (n) => Math.round((n || 0) * 100) / 100;
+const pad = (n) => String(n).padStart(2, '0');
+const monthKey = (d) => { d = new Date(d); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
+const todayKey = () => monthKey(new Date());
+const addMonths = (key, n) => { const [y, m] = key.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return monthKey(d); };
+const monthLabel = (key, opts = { month: 'long', year: 'numeric' }) => { const [y, m] = key.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('it-IT', opts); };
+const daysInMonth = (key) => { const [y, m] = key.split('-').map(Number); return new Date(y, m, 0).getDate(); };
+const isoDate = (d) => { d = new Date(d); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const fromDateInput = (s) => new Date(`${s}T12:00:00`).toISOString();
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
+const parseNum = (s) => { if (typeof s === 'number') return s; s = String(s || '').replace(/[^0-9,.\-]/g, ''); if (s.includes(',') && s.includes('.')) s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, ''); else s = s.replace(',', '.'); const n = parseFloat(s); return isNaN(n) ? 0 : n; };
+
+function toast(msg) {
+  const t = document.createElement('div');
+  t.className = 'toast'; t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2600);
+}
+async function safely(fn) {
+  try { return await fn(); }
+  catch (e) { console.error(e); toast(e?.message || 'Qualcosa è andato storto'); }
+}
+
+/* =========================================================
+   Backend: Supabase oppure Demo (dati salvati nel browser)
+   ========================================================= */
+function getConfig() {
+  let url = SUPABASE_URL, key = SUPABASE_ANON_KEY;
+  try {
+    const saved = JSON.parse(localStorage.getItem('soldi-config') || 'null');
+    if ((!url || !key) && saved) { url = saved.url; key = saved.key; }
+  } catch {}
+  return url && key ? { url: url.replace(/\/$/, ''), key } : null;
+}
+
+const TABLES = ['categories', 'recurring', 'transactions', 'category_rules', 'holdings', 'goals'];
+
+async function makeSupabase(cfg) {
+  const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+  const sb = createClient(cfg.url, cfg.key, { auth: { persistSession: true, autoRefreshToken: true } });
+  const ok = ({ data, error }) => { if (error) throw error; return data; };
+  return {
+    kind: 'supabase', sb, cfg,
+    async session() { return ok(await sb.auth.getSession()).session; },
+    async signIn(email, password) { return ok(await sb.auth.signInWithPassword({ email, password })); },
+    async signUp(email, password) { return ok(await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.href.split('#')[0] } })); },
+    async signOut() { await sb.auth.signOut(); },
+    async loadAll() {
+      ok(await sb.rpc('init_user'));
+      const out = { settings: ok(await sb.from('settings').select('*').single()) };
+      for (const t of TABLES.filter((t) => t !== 'transactions')) out[t] = ok(await sb.from(t).select('*'));
+      out.transactions = [];
+      for (let from = 0; ; from += 1000) {
+        const rows = ok(await sb.from('transactions').select('*').order('date', { ascending: false }).range(from, from + 999));
+        out.transactions.push(...rows);
+        if (rows.length < 1000) break;
+      }
+      return out;
+    },
+    async insert(t, row) { return ok(await sb.from(t).insert(row).select().single()); },
+    async update(t, id, patch) { return ok(await sb.from(t).update(patch).eq('id', id).select().single()); },
+    async remove(t, id) { ok(await sb.from(t).delete().eq('id', id)); },
+    async updateSettings(patch) { return ok(await sb.from('settings').update(patch).eq('user_id', state.settings.user_id).select().single()); },
+    async rotateToken() { return ok(await sb.rpc('rotate_ingest_token')); },
+    async quotes(symbols) {
+      const { data, error } = await sb.functions.invoke('quotes', { body: { symbols } });
+      if (error) throw new Error('Funzione prezzi non raggiungibile: controlla di averla pubblicata (vedi guida)');
+      return data.prices || {};
+    },
+  };
+}
+
+function makeDemo() {
+  const KEY = 'soldi-demo-data';
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
+  let db = load() || seedDemo();
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch {} };
+  save();
+  return {
+    kind: 'demo',
+    async session() { return { user: { email: 'demo' } }; },
+    async signOut() { localStorage.removeItem('soldi-mode'); localStorage.removeItem(KEY); },
+    async loadAll() { return structuredClone(db); },
+    async insert(t, row) {
+      if (t === 'transactions' && row.recurring_id && db.transactions.some((x) => x.recurring_id === row.recurring_id && x.recurring_month === row.recurring_month)) throw { code: '23505' };
+      const r = { id: uid(), created_at: new Date().toISOString(), ...row }; db[t].push(r); save(); return structuredClone(r);
+    },
+    async update(t, id, patch) { const r = db[t].find((x) => x.id === id); Object.assign(r, patch); save(); return structuredClone(r); },
+    async remove(t, id) { db[t] = db[t].filter((x) => x.id !== id); save(); },
+    async updateSettings(patch) { Object.assign(db.settings, patch); save(); return structuredClone(db.settings); },
+    async rotateToken() { db.settings.ingest_token = uid(); save(); return db.settings.ingest_token; },
+    async quotes(symbols) {
+      const out = {};
+      for (const h of db.holdings) if (symbols.includes(h.symbol)) out[h.symbol] = { price_eur: h.last_price * (1 + (Math.random() - 0.5) * 0.02) };
+      return out;
+    },
+  };
+}
+
+function seedDemo() {
+  let s = 7; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const pick = (a) => a[Math.floor(rnd() * a.length)];
+  const cats = [
+    ['Affitto', 'expense', 'home'], ['Spesa', 'expense', 'shopping-cart'], ['Bollette', 'expense', 'bolt'], ['Abbonamenti', 'expense', 'repeat'],
+    ['Trasporti', 'expense', 'car'], ['Ristoranti', 'expense', 'tools-kitchen-2'], ['Personali', 'expense', 'user'], ['Salute', 'expense', 'heart'], ['Altro', 'expense', 'dots'],
+    ['Stipendio', 'income', 'briefcase'], ['Arbitraggio', 'income', 'arrows-exchange'], ['Altre entrate', 'income', 'plus'],
+  ].map(([name, kind, icon], i) => ({ id: uid(), name, kind, icon, sort: i }));
+  const C = Object.fromEntries(cats.map((c) => [c.name, c.id]));
+  const now = new Date(); const cur = todayKey(); const start = addMonths(cur, -5);
+  const recurring = [
+    ['Affitto', 650, 'Affitto', 1], ['Internet', 27.9, 'Bollette', 10], ['Luce e gas', 78, 'Bollette', 20],
+    ['Netflix', 13.99, 'Abbonamenti', 15], ['Spotify', 10.99, 'Abbonamenti', 5], ['Palestra', 39, 'Abbonamenti', 3],
+  ].map(([name, amount, cat, day]) => ({ id: uid(), name, amount, kind: 'expense', category_id: C[cat], day_of_month: day, active: true, created_at: new Date(now.getFullYear(), now.getMonth() - 6, 1).toISOString() }));
+  const tx = [];
+  const add = (key, day, amount, kind, cat, description, extra = {}) => {
+    const [y, m] = key.split('-').map(Number);
+    const d = new Date(y, m - 1, Math.min(day, daysInMonth(key)), 9 + Math.floor(rnd() * 10), Math.floor(rnd() * 60));
+    if (d > now) return;
+    tx.push({ id: uid(), date: d.toISOString(), amount: round2(amount), kind, category_id: cat ? C[cat] : null, description, card: extra.card || null, source: extra.source || 'manual', needs_review: !!extra.review, recurring_id: extra.rid || null, recurring_month: extra.rid ? key : null });
+  };
+  for (let i = 0; i < 6; i++) {
+    const key = addMonths(start, i);
+    add(key, 1, 1900, 'income', 'Stipendio', 'Stipendio');
+    for (let k = 0; k < 2 + Math.floor(rnd() * 3); k++) add(key, 3 + Math.floor(rnd() * 25), 60 + rnd() * 220, 'income', 'Arbitraggio', pick(['Arbitraggio Binance', 'Arbitraggio Vinted', 'Arbitraggio eBay']));
+    for (const r of recurring) add(key, r.day_of_month, r.amount, 'expense', cats.find((c) => c.id === r.category_id).name, r.name, { source: 'recurring', rid: r.id });
+    for (let w = 0; w < 5; w++) add(key, 2 + w * 6, 35 + rnd() * 60, 'expense', 'Spesa', pick(['ESSELUNGA', 'Coop', 'Lidl', 'Carrefour Express']), { source: 'wallet', card: 'Visa' });
+    for (let k = 0; k < 6; k++) add(key, 1 + Math.floor(rnd() * 28), 3 + rnd() * 40, 'expense', pick(['Ristoranti', 'Personali', 'Trasporti']), pick(['Bar Centrale', 'Amazon', 'Trenitalia', 'Sushi Ko', 'Zara', 'Q8']), { source: 'wallet', card: pick(['Visa', 'Revolut']) });
+    if (rnd() > 0.5) add(key, 12, 25 + rnd() * 60, 'expense', 'Salute', 'Farmacia');
+  }
+  add(cur, now.getDate(), 4.2, 'expense', null, 'Caffè Vergnano', { source: 'wallet', card: 'Visa', review: true });
+  add(cur, Math.max(1, now.getDate() - 1), 23.5, 'expense', null, 'IKEA', { source: 'wallet', card: 'Revolut', review: true });
+  return {
+    settings: { user_id: 'demo', savings_pct: 20, savings_start: 800, start_month: start, ingest_token: uid() },
+    categories: cats, recurring, transactions: tx,
+    category_rules: [{ id: uid(), pattern: 'esselunga', category_id: C['Spesa'] }, { id: uid(), pattern: 'trenitalia', category_id: C['Trasporti'] }],
+    holdings: [
+      { id: uid(), name: 'Vanguard FTSE All-World', symbol: 'VWCE.DE', kind: 'etf', quantity: 30, avg_cost: 108.4, last_price: 131.2, price_updated_at: now.toISOString() },
+      { id: uid(), name: 'Apple', symbol: 'AAPL', kind: 'stock', quantity: 8, avg_cost: 165, last_price: 198.3, price_updated_at: now.toISOString() },
+      { id: uid(), name: 'Eni', symbol: 'ENI.MI', kind: 'stock', quantity: 60, avg_cost: 14.2, last_price: 13.6, price_updated_at: now.toISOString() },
+      { id: uid(), name: 'Bitcoin', symbol: 'BTC-EUR', kind: 'crypto', quantity: 0.035, avg_cost: 52000, last_price: 81500, price_updated_at: now.toISOString() },
+      { id: uid(), name: 'Ethereum', symbol: 'ETH-EUR', kind: 'crypto', quantity: 0.9, avg_cost: 2900, last_price: 2650, price_updated_at: now.toISOString() },
+    ],
+    goals: [{ id: uid(), name: 'Fondo emergenza', target: 6000, sort: 1 }, { id: uid(), name: 'Viaggio in Giappone', target: 4000, sort: 2 }],
+  };
+}
+
+/* =========================================================
+   Stato e calcoli
+   ========================================================= */
+let api = null;
+const state = { settings: {}, categories: [], recurring: [], transactions: [], category_rules: [], holdings: [], goals: [], month: todayKey(), filter: 'all', query: '' };
+
+const cat = (id) => state.categories.find((c) => c.id === id);
+const catsOf = (kind) => state.categories.filter((c) => c.kind === kind).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name));
+const txOf = (key) => state.transactions.filter((t) => monthKey(t.date) === key);
+
+function monthStats(key) {
+  const list = txOf(key);
+  let income = 0, expense = 0; const byCat = {}, incByCat = {};
+  for (const t of list) {
+    const a = Number(t.amount) || 0;
+    if (t.kind === 'income') { income += a; incByCat[t.category_id || 'none'] = (incByCat[t.category_id || 'none'] || 0) + a; }
+    else { expense += a; byCat[t.category_id || 'none'] = (byCat[t.category_id || 'none'] || 0) + a; }
+  }
+  const p = Number(state.settings.savings_pct) || 0;
+  const quota = income * p / 100;
+  const net = income - expense;
+  const extra = net - quota;
+  return { list, income, expense, byCat, incByCat, quota, net, extra, saved: net };
+}
+
+function savingsHistory() {
+  const start = state.settings.start_month || todayKey();
+  const months = [];
+  for (let k = start; k <= todayKey(); k = addMonths(k, 1)) months.push({ key: k, ...monthStats(k) });
+  const total = (Number(state.settings.savings_start) || 0) + months.reduce((s, m) => s + m.net, 0);
+  return { months, total };
+}
+
+function portfolio() {
+  let value = 0, cost = 0; const byKind = { stock: 0, etf: 0, crypto: 0 };
+  const rows = state.holdings.map((h) => {
+    const price = h.last_price != null ? Number(h.last_price) : Number(h.avg_cost);
+    const v = Number(h.quantity) * price, c = Number(h.quantity) * Number(h.avg_cost);
+    value += v; cost += c; byKind[h.kind] = (byKind[h.kind] || 0) + v;
+    return { ...h, value: v, cost: c, pl: v - c, plPct: c ? (v - c) / c * 100 : 0 };
+  }).sort((a, b) => b.value - a.value);
+  return { rows, value, cost, pl: value - cost, plPct: cost ? (value - cost) / cost * 100 : 0, byKind };
+}
+
+async function applyRecurring() {
+  const key = todayKey(); const today = new Date().getDate();
+  for (const r of state.recurring.filter((r) => r.active)) {
+    if (r.created_at && monthKey(r.created_at) > key) continue;
+    const day = Math.min(r.day_of_month, daysInMonth(key));
+    if (today < day) continue;
+    if (state.transactions.some((t) => t.recurring_id === r.id && t.recurring_month === key)) continue;
+    const [y, m] = key.split('-').map(Number);
+    try {
+      const row = await api.insert('transactions', { date: new Date(y, m - 1, day, 12).toISOString(), amount: r.amount, kind: r.kind, category_id: r.category_id, description: r.name, source: 'recurring', recurring_id: r.id, recurring_month: key });
+      state.transactions.unshift(row);
+    } catch (e) { if (e?.code !== '23505') console.warn(e); }
+  }
+}
+
+/* =========================================================
+   Avvio
+   ========================================================= */
+const root = $('#root');
+
+async function boot() {
+  const cfg = getConfig();
+  const demo = localStorage.getItem('soldi-mode') === 'demo';
+  if (demo) api = makeDemo();
+  else if (cfg) {
+    try { api = await makeSupabase(cfg); }
+    catch (e) { root.innerHTML = `<div class="auth"><div class="card"><h1>Offline</h1><p class="muted">Non riesco a caricare Supabase. Controlla la connessione e riprova.</p><button class="btn block" onclick="location.reload()">Riprova</button></div></div>`; return; }
+    api.sb.auth.onAuthStateChange((ev) => { if (ev === 'SIGNED_OUT') renderAuth(); });
+  } else return renderSetup();
+
+  const session = await api.session();
+  if (!session) return renderAuth();
+  await startApp();
+}
+
+async function startApp() {
+  root.innerHTML = `<div class="auth"><div class="muted">Caricamento…</div></div>`;
+  try { Object.assign(state, await api.loadAll()); }
+  catch (e) {
+    console.error(e);
+    root.innerHTML = `<div class="auth"><div class="card"><h1>Errore</h1><p class="muted">${esc(e.message || e)}</p><p class="muted small">Hai eseguito <b>schema.sql</b> nel progetto Supabase?</p><button class="btn block" onclick="location.reload()">Riprova</button></div></div>`;
+    return;
+  }
+  await applyRecurring();
+  renderShell();
+  window.addEventListener('hashchange', render);
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible' && api.kind === 'supabase') { await safely(async () => { Object.assign(state, await api.loadAll()); render(); }); }
+  });
+  render();
+}
+
+function renderSetup() {
+  root.innerHTML = `
+  <div class="auth"><div class="card">
+    <img class="logo" src="icons/icon-192.png" alt="">
+    <h1>Soldi</h1>
+    <p class="muted">Collega il tuo progetto Supabase per salvare i dati online, oppure prova l'app con dati di esempio.</p>
+    <label class="field"><span>Project URL</span><input id="u" type="text" placeholder="https://abcd.supabase.co" autocapitalize="off" autocorrect="off"></label>
+    <label class="field"><span>Anon public key</span><input id="k" type="text" placeholder="eyJhbGciOi..." autocapitalize="off" autocorrect="off"></label>
+    <div class="err" id="err"></div>
+    <button class="btn primary block" id="save">Collega</button>
+    <div style="height:10px"></div>
+    <button class="btn block" id="demo"><i class="ti ti-player-play"></i> Prova la demo</button>
+  </div></div>`;
+  $('#save').onclick = () => {
+    const url = $('#u').value.trim(), key = $('#k').value.trim();
+    if (!/^https:\/\/.+/.test(url) || key.length < 20) { $('#err').textContent = 'Inserisci URL e chiave del progetto.'; return; }
+    localStorage.setItem('soldi-config', JSON.stringify({ url, key })); location.reload();
+  };
+  $('#demo').onclick = () => { localStorage.setItem('soldi-mode', 'demo'); location.reload(); };
+}
+
+function renderAuth() {
+  let signup = false;
+  const draw = () => {
+    root.innerHTML = `
+    <div class="auth"><form class="card" id="f">
+      <img class="logo" src="icons/icon-192.png" alt="">
+      <h1>${signup ? 'Crea account' : 'Bentornato'}</h1>
+      <p class="muted">${signup ? 'Una volta sola: poi resti collegato.' : 'Accedi per vedere i tuoi conti.'}</p>
+      <label class="field"><span>Email</span><input id="e" type="email" autocomplete="email" required></label>
+      <label class="field"><span>Password</span><input id="p" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="6" required></label>
+      <div class="err" id="err"></div>
+      <button class="btn primary block" type="submit">${signup ? 'Crea account' : 'Accedi'}</button>
+      <div style="height:10px"></div>
+      <button class="btn block" type="button" id="sw">${signup ? 'Ho già un account' : 'Crea un account'}</button>
+    </form></div>`;
+    $('#sw').onclick = () => { signup = !signup; draw(); };
+    $('#f').onsubmit = async (ev) => {
+      ev.preventDefault(); $('#err').textContent = '';
+      try {
+        if (signup) {
+          const r = await api.signUp($('#e').value, $('#p').value);
+          if (!r.session) { $('#err').textContent = 'Ti ho mandato una mail: conferma l\'indirizzo e poi accedi.'; signup = false; return; }
+        } else await api.signIn($('#e').value, $('#p').value);
+        await startApp();
+      } catch (e) { $('#err').textContent = e.message === 'Invalid login credentials' ? 'Email o password errate.' : e.message; }
+    };
+  };
+  draw();
+}
+
+/* =========================================================
+   Shell + router
+   ========================================================= */
+const ROUTES = [
+  ['', 'Home', 'layout-dashboard'],
+  ['movimenti', 'Movimenti', 'list-details'],
+  ['risparmio', 'Risparmio', 'pig-money'],
+  ['investimenti', 'Investimenti', 'chart-line'],
+  ['impostazioni', 'Altro', 'settings'],
+];
+const route = () => location.hash.replace(/^#\/?/, '').split('?')[0];
+
+function renderShell() {
+  const links = ROUTES.map(([r, l, i]) => `<a href="#/${r}" data-r="${r}"><i class="ti ti-${i}" aria-hidden="true"></i><span>${l}</span></a>`).join('');
+  root.innerHTML = `
+  <div class="app">
+    <nav class="side"><div class="brand"><img src="icons/icon-192.png" alt="">Soldi</div>${links}</nav>
+    <main id="view"></main>
+  </div>
+  <nav class="tabbar">${links}</nav>
+  <button class="fab" id="fab" aria-label="Aggiungi movimento"><i class="ti ti-plus"></i></button>
+  ${api.kind === 'demo' ? '<div class="demo-flag">Demo</div>' : ''}`;
+  $('#fab').onclick = () => txSheet();
+}
+
+function render() {
+  const r = route();
+  $$('nav a').forEach((a) => a.classList.toggle('active', a.dataset.r === r));
+  const view = $('#view'); if (!view) return;
+  const fn = { '': viewHome, movimenti: viewTx, risparmio: viewSavings, investimenti: viewInvest, impostazioni: viewSettings }[r] || viewHome;
+  fn(view);
+  $('#fab').classList.toggle('hidden', r === 'impostazioni');
+}
+
+function header(title, withMonth = true) {
+  return `<div class="top"><h1>${title}</h1>${withMonth ? `
+    <div class="month-nav">
+      <button class="icon-btn" data-m="-1" aria-label="Mese precedente"><i class="ti ti-chevron-left"></i></button>
+      <span>${monthLabel(state.month)}</span>
+      <button class="icon-btn" data-m="1" aria-label="Mese successivo"><i class="ti ti-chevron-right"></i></button>
+    </div>` : ''}</div>`;
+}
+function bindMonth(view) {
+  $$('[data-m]', view).forEach((b) => b.onclick = () => { state.month = addMonths(state.month, Number(b.dataset.m)); render(); });
+}
+
+/* =========================================================
+   Componenti
+   ========================================================= */
+function txRow(t) {
+  const c = cat(t.category_id);
+  const icon = c?.icon || (t.kind === 'income' ? 'plus' : 'question-mark');
+  const d = new Date(t.date);
+  const meta = [t.needs_review ? null : (c?.name || 'Da classificare'), d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })];
+  if (t.card) meta.push(t.card);
+  const metaTxt = meta.filter(Boolean);
+  const src = t.source === 'wallet' ? '<span class="pill src"><i class="ti ti-device-mobile"></i>Apple Pay</span>' : t.source === 'recurring' ? '<span class="pill src"><i class="ti ti-repeat"></i></span>' : '';
+  return `<button class="row" data-tx="${t.id}">
+    <div class="ico"><i class="ti ti-${icon}"></i></div>
+    <div style="min-width:0"><div class="t1"><span>${esc(t.description || c?.name || 'Movimento')}</span></div><div class="t2">${t.needs_review ? '<span class="pill">da classificare</span> ' : ''}${src} ${esc(metaTxt.join(' · '))}</div></div>
+    <div class="amt num ${t.kind === 'income' ? 'pos' : ''}">${t.kind === 'income' ? '+' : '−'}${fmt(t.amount)}</div>
+  </button>`;
+}
+function bindTxRows(view) { $$('[data-tx]', view).forEach((b) => b.onclick = () => txSheet(state.transactions.find((t) => t.id === b.dataset.tx))); }
+
+function catBars(byCat, kind = 'expense') {
+  const entries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return `<div class="empty"><i class="ti ti-receipt-off"></i>Nessun movimento questo mese</div>`;
+  const max = entries[0][1];
+  return entries.map(([id, v]) => {
+    const c = cat(id);
+    return `<div class="bar-row" title="${esc(c?.name || 'Da classificare')}: ${fmt(v)}">
+      <div class="ico"><i class="ti ti-${c?.icon || 'question-mark'}"></i></div>
+      <div><div class="name"><span>${esc(c?.name || 'Da classificare')}</span></div><div class="track"><div class="fill" style="width:${Math.max(2, Math.round(v / max * 100))}%"></div></div></div>
+      <div class="amt num">${fmt(v)}</div></div>`;
+  }).join('');
+}
+
+function trendChart(endKey) {
+  const months = Array.from({ length: 6 }, (_, i) => addMonths(endKey, i - 5)).map((k) => ({ k, ...monthStats(k) }));
+  const W = 600, H = 180, padL = 44, padB = 22, padT = 8;
+  const max = Math.max(100, ...months.map((m) => Math.max(m.income, m.expense)));
+  const step = Math.pow(10, Math.floor(Math.log10(max))); const top = Math.ceil(max / step) * step;
+  const y = (v) => H - padB - (v / top) * (H - padB - padT);
+  const gw = (W - padL) / 6, bw = Math.min(22, gw / 3.2);
+  const bar = (x, v, color) => { const h = Math.max(0, H - padB - y(v)); if (h < 0.5) return ''; const r = Math.min(4, h, bw / 2); const yy = H - padB - h;
+    return `<path d="M${x},${H - padB} V${yy + r} Q${x},${yy} ${x + r},${yy} H${x + bw - r} Q${x + bw},${yy} ${x + bw},${yy + r} V${H - padB} Z" fill="${color}"/>`; };
+  const ticks = [0, top / 2, top];
+  let svg = ticks.map((t) => `<line class="gridline" x1="${padL}" x2="${W}" y1="${y(t)}" y2="${y(t)}"/><text class="axis" x="${padL - 6}" y="${y(t) + 4}" text-anchor="end">${t >= 1000 ? (t / 1000).toLocaleString('it-IT') + 'k' : t}</text>`).join('');
+  months.forEach((m, i) => {
+    const gx = padL + i * gw, cx = gx + gw / 2;
+    svg += bar(cx - bw - 1, m.income, 'var(--s-income)') + bar(cx + 1, m.expense, 'var(--s-expense)');
+    svg += `<text class="axis" x="${cx}" y="${H - 6}" text-anchor="middle" style="${m.k === endKey ? 'font-weight:600;fill:var(--text)' : ''}">${monthLabel(m.k, { month: 'short' })}</text>`;
+    svg += `<rect x="${gx}" y="0" width="${gw}" height="${H}" fill="transparent" data-i="${i}" style="cursor:pointer"/>`;
+  });
+  setTimeout(() => {
+    const el = $('#trend'); if (!el) return; const tip = $('.tip', el);
+    $$('rect[data-i]', el).forEach((r) => {
+      const show = () => { const m = months[r.dataset.i]; const box = el.getBoundingClientRect(); const rb = r.getBoundingClientRect();
+        tip.innerHTML = `<b style="text-transform:capitalize">${monthLabel(m.k)}</b><br>Entrate <span class="num">${fmt(m.income)}</span><br>Uscite <span class="num">${fmt(m.expense)}</span><br>Saldo <span class="num ${m.net >= 0 ? 'pos' : 'neg'}">${fmt(m.net)}</span>`;
+        tip.style.left = Math.min(Math.max(rb.left - box.left + rb.width / 2, 70), box.width - 70) + 'px'; tip.style.top = '40px'; tip.classList.remove('hidden'); };
+      r.addEventListener('mouseenter', show); r.addEventListener('click', show);
+      r.addEventListener('mouseleave', () => tip.classList.add('hidden'));
+    });
+  });
+  return `<div class="legend"><span><i style="background:var(--s-income)"></i>Entrate</span><span><i style="background:var(--s-expense)"></i>Uscite</span></div>
+    <div class="chart" id="trend"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Entrate e uscite degli ultimi 6 mesi">${svg}</svg><div class="tip hidden"></div></div>`;
+}
+
+/* =========================================================
+   Viste
+   ========================================================= */
+function viewHome(view) {
+  const m = monthStats(state.month);
+  const prev = monthStats(addMonths(state.month, -1));
+  const pf = portfolio();
+  const review = state.transactions.filter((t) => t.needs_review).length;
+  const inc = catsOf('income').map((c) => m.incByCat[c.id] ? `${c.name} ${fmt0(m.incByCat[c.id])}` : '').filter(Boolean).join(' · ') || 'Nessuna entrata';
+  const sh = savingsHistory();
+  const goal = [...state.goals].sort((a, b) => a.sort - b.sort)[0];
+  const recent = [...m.list].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 6);
+  const diff = prev.expense ? (m.expense - prev.expense) / prev.expense * 100 : 0;
+
+  view.innerHTML = `${header('Home')}
+  ${review ? `<button class="banner" id="rev"><i class="ti ti-alert-circle"></i><div><b>${review} ${review === 1 ? 'pagamento' : 'pagamenti'} Apple Pay da classificare.</b><br>Tocca per assegnare la categoria.</div></button>` : ''}
+  <div class="grid kpis">
+    <div class="card kpi"><div class="label"><i class="ti ti-arrow-down-left"></i>Entrate</div><div class="value num pos">${fmt(m.income)}</div><div class="sub">${esc(inc)}</div></div>
+    <div class="card kpi"><div class="label"><i class="ti ti-arrow-up-right"></i>Uscite</div><div class="value num">${fmt(m.expense)}</div><div class="sub">${prev.expense ? `${pct(diff)} sul mese scorso` : m.income ? `${Math.round(m.expense / m.income * 100)}% delle entrate` : '—'}</div></div>
+    <div class="card kpi"><div class="label"><i class="ti ti-pig-money"></i>Risparmio del mese</div><div class="value num ${m.net < 0 ? 'neg' : ''}">${fmt(m.net)}</div><div class="sub">Quota ${state.settings.savings_pct}%: ${fmt0(m.quota)}${m.extra > 0 ? ` · extra ${fmt0(m.extra)}` : ''}</div></div>
+    <div class="card kpi"><div class="label"><i class="ti ti-chart-line"></i>Investimenti</div><div class="value num">${fmt0(pf.value)}</div><div class="sub ${pf.pl >= 0 ? 'pos' : 'neg'}">${pf.cost ? `${pct(pf.plPct)} · ${pf.pl >= 0 ? '+' : ''}${fmt0(pf.pl)}` : 'Aggiungi le tue posizioni'}</div></div>
+  </div>
+  <div class="grid two section">
+    <div class="card"><h2>Uscite per categoria</h2>${catBars(m.byCat)}</div>
+    <div class="card"><h2>Ultimi 6 mesi</h2>${trendChart(state.month)}</div>
+  </div>
+  <div class="grid two section">
+    <div class="card"><h2>Movimenti recenti <a class="link" href="#/movimenti">Vedi tutti</a></h2>
+      <div class="list">${recent.length ? recent.map(txRow).join('') : '<div class="empty"><i class="ti ti-receipt"></i>Nessun movimento. Tocca + per aggiungerne uno.</div>'}</div></div>
+    <div class="card"><h2>Risparmi <a class="link" href="#/risparmio">Dettagli</a></h2>
+      <div class="kpi"><div class="label">Fondo risparmi totale</div><div class="value num">${fmt(sh.total)}</div></div>
+      ${goal ? `<div style="margin-top:14px"><div class="name small" style="display:flex;justify-content:space-between;margin-bottom:6px"><span>${esc(goal.name)}</span><span class="muted num">${fmt0(Math.min(sh.total, goal.target))} / ${fmt0(goal.target)}</span></div><div class="progress"><div style="width:${Math.min(100, Math.max(0, sh.total / goal.target * 100))}%"></div></div></div>` : '<p class="muted small">Crea un obiettivo nella sezione Risparmio.</p>'}
+      ${m.income ? `<p class="small muted" style="margin:14px 0 0">Questo mese metti da parte subito <b class="num" style="color:var(--text)">${fmt(m.quota)}</b> (${state.settings.savings_pct}% delle entrate).</p>` : ''}
+    </div>
+  </div>`;
+  bindMonth(view); bindTxRows(view);
+  if ($('#rev', view)) $('#rev', view).onclick = () => { state.filter = 'review'; location.hash = '#/movimenti'; };
+}
+
+function viewTx(view) {
+  const m = monthStats(state.month);
+  let list = state.filter === 'review' ? state.transactions.filter((t) => t.needs_review) : m.list;
+  if (state.filter === 'expense' || state.filter === 'income') list = list.filter((t) => t.kind === state.filter);
+  else if (state.filter.startsWith('cat:')) list = list.filter((t) => t.category_id === state.filter.slice(4));
+  const q = state.query.trim().toLowerCase();
+  if (q) list = list.filter((t) => `${t.description || ''} ${cat(t.category_id)?.name || ''} ${t.card || ''}`.toLowerCase().includes(q));
+  list = [...list].sort((a, b) => new Date(b.date) - new Date(a.date));
+  const groups = {};
+  for (const t of list) (groups[isoDate(t.date)] ||= []).push(t);
+  const opts = [['all', 'Tutti'], ['expense', 'Uscite'], ['income', 'Entrate'], ['review', 'Da classificare'], ...state.categories.map((c) => [`cat:${c.id}`, c.name])];
+  view.innerHTML = `${header('Movimenti', state.filter !== 'review')}
+  <div class="toolbar">
+    <input type="search" id="q" placeholder="Cerca esercente o categoria" value="${esc(state.query)}">
+    <select id="flt">${opts.map(([v, l]) => `<option value="${v}" ${state.filter === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+  </div>
+  <div class="grid kpis" style="margin-bottom:12px">
+    <div class="card kpi"><div class="label">Entrate</div><div class="value num pos" style="font-size:20px">${fmt(list.filter((t) => t.kind === 'income').reduce((s, t) => s + Number(t.amount), 0))}</div></div>
+    <div class="card kpi"><div class="label">Uscite</div><div class="value num" style="font-size:20px">${fmt(list.filter((t) => t.kind === 'expense').reduce((s, t) => s + Number(t.amount), 0))}</div></div>
+  </div>
+  <div class="card" style="padding:4px 12px 8px">
+    ${Object.keys(groups).length ? Object.entries(groups).map(([d, ts]) => `<div class="day-head">${new Date(d + 'T12:00').toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}</div><div class="list">${ts.map(txRow).join('')}</div>`).join('') : `<div class="empty"><i class="ti ti-${state.filter === 'review' ? 'circle-check' : 'receipt'}"></i>${state.filter === 'review' ? 'Tutto classificato.' : 'Nessun movimento.'}</div>`}
+  </div>`;
+  bindMonth(view); bindTxRows(view);
+  $('#flt').onchange = (e) => { state.filter = e.target.value; render(); };
+  $('#q').oninput = (e) => { state.query = e.target.value; const pos = e.target.selectionStart; render(); const i = $('#q'); i.focus(); i.setSelectionRange(pos, pos); };
+}
+
+function viewSavings(view) {
+  const m = monthStats(state.month);
+  const sh = savingsHistory();
+  const p = state.settings.savings_pct;
+  let left = sh.total;
+  const goals = [...state.goals].sort((a, b) => a.sort - b.sort).map((g) => { const have = Math.max(0, Math.min(left, g.target)); left -= have; return { ...g, have }; });
+  const usedQuota = m.extra < 0 ? Math.min(-m.extra, m.quota) : 0;
+  view.innerHTML = `${header('Risparmio')}
+  <div class="grid two">
+    <div class="card">
+      <h2>Questo mese</h2>
+      <div class="bar-row" style="grid-template-columns:1fr auto"><span>Entrate</span><span class="num pos">${fmt(m.income)}</span></div>
+      <div class="bar-row" style="grid-template-columns:1fr auto"><span>Quota fissa (${p}%)<br><span class="small muted">da spostare subito sul conto risparmio</span></span><span class="num"><b>${fmt(m.quota)}</b></span></div>
+      <div class="bar-row" style="grid-template-columns:1fr auto"><span>Uscite</span><span class="num">−${fmt(m.expense)}</span></div>
+      <div class="bar-row" style="grid-template-columns:1fr auto"><span>Avanzo extra<br><span class="small muted">quello che resta dopo spese e quota</span></span><span class="num ${m.extra >= 0 ? 'pos' : 'neg'}">${fmt(m.extra)}</span></div>
+      <div style="border-top:0.5px solid var(--border);margin:8px 0"></div>
+      <div class="bar-row" style="grid-template-columns:1fr auto"><b>Risparmiato nel mese</b><b class="num ${m.net >= 0 ? '' : 'neg'}">${fmt(m.net)}</b></div>
+      ${usedQuota > 0 ? `<div class="banner" style="margin:10px 0 0;cursor:default"><i class="ti ti-alert-triangle"></i><div>Le spese stanno intaccando la quota fissa per <b class="num">${fmt(usedQuota)}</b>.</div></div>` : ''}
+      <label class="field" style="margin:16px 0 0"><span>Percentuale da risparmiare: <b id="pv">${p}%</b></span><input type="range" min="0" max="60" step="1" value="${p}" id="pct" style="width:100%"></label>
+    </div>
+    <div class="card">
+      <h2>Fondo risparmi <span class="num" style="font-size:20px">${fmt(sh.total)}</span></h2>
+      <p class="small muted" style="margin:-6px 0 12px">Saldo iniziale ${fmt0(state.settings.savings_start)} + risparmi da ${monthLabel(state.settings.start_month || todayKey())}</p>
+      ${goals.map((g) => `<button class="row" data-goal="${g.id}" style="grid-template-columns:1fr auto">
+        <div><div class="t1"><span>${esc(g.name)}</span></div><div class="progress" style="margin-top:6px"><div style="width:${g.have / g.target * 100}%"></div></div><div class="t2 num">${fmt0(g.have)} di ${fmt0(g.target)}</div></div>
+        <div class="amt num muted">${Math.round(g.have / g.target * 100)}%</div></button>`).join('') || '<div class="empty"><i class="ti ti-target"></i>Nessun obiettivo</div>'}
+      <button class="btn sm" id="addGoal" style="margin-top:10px"><i class="ti ti-plus"></i>Obiettivo</button>
+      <p class="small muted" style="margin:10px 0 0">Gli obiettivi si riempiono in ordine, dal primo all'ultimo.</p>
+    </div>
+  </div>
+  <div class="card section">
+    <h2>Storico mensile</h2>
+    <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px;min-width:460px">
+      <thead><tr class="muted small" style="text-align:right"><th style="text-align:left;font-weight:500;padding:6px 0">Mese</th><th style="font-weight:500">Entrate</th><th style="font-weight:500">Uscite</th><th style="font-weight:500">Quota</th><th style="font-weight:500">Extra</th><th style="font-weight:500">Risparmio</th></tr></thead>
+      <tbody>${[...sh.months].reverse().map((x) => `<tr style="text-align:right;border-top:0.5px solid var(--border)"><td style="text-align:left;padding:8px 0;text-transform:capitalize">${monthLabel(x.key, { month: 'short', year: '2-digit' })}</td><td class="num">${fmt0(x.income)}</td><td class="num">${fmt0(x.expense)}</td><td class="num">${fmt0(x.quota)}</td><td class="num ${x.extra < 0 ? 'neg' : ''}">${fmt0(x.extra)}</td><td class="num ${x.net < 0 ? 'neg' : ''}"><b>${fmt0(x.net)}</b></td></tr>`).join('')}</tbody>
+    </table></div>
+  </div>`;
+  bindMonth(view);
+  const r = $('#pct'); r.oninput = () => { $('#pv').textContent = r.value + '%'; };
+  r.onchange = () => safely(async () => { state.settings = await api.updateSettings({ savings_pct: Number(r.value) }); render(); });
+  $('#addGoal').onclick = () => goalSheet();
+  $$('[data-goal]', view).forEach((b) => b.onclick = () => goalSheet(state.goals.find((g) => g.id === b.dataset.goal)));
+}
+
+let refreshing = false;
+async function refreshPrices(force = false) {
+  const hs = state.holdings.filter((h) => h.symbol);
+  if (!hs.length || refreshing) return;
+  const oldest = Math.min(...hs.map((h) => h.price_updated_at ? new Date(h.price_updated_at).getTime() : 0));
+  if (!force && Date.now() - oldest < 15 * 60 * 1000) return;
+  refreshing = true; render();
+  await safely(async () => {
+    const prices = await api.quotes([...new Set(hs.map((h) => h.symbol))]);
+    let n = 0;
+    for (const h of hs) {
+      const p = prices[h.symbol]?.price_eur;
+      if (p) { const row = await api.update('holdings', h.id, { last_price: p, price_updated_at: new Date().toISOString() }); Object.assign(h, row); n++; }
+    }
+    if (force) toast(n ? `Prezzi aggiornati (${n})` : 'Nessun prezzo trovato: controlla i simboli');
+  });
+  refreshing = false; if (route() === 'investimenti') render();
+}
+
+function viewInvest(view) {
+  const pf = portfolio();
+  const last = state.holdings.map((h) => h.price_updated_at).filter(Boolean).sort().pop();
+  const kinds = { stock: 'Azioni', etf: 'ETF', crypto: 'Crypto' };
+  const share = (k) => pf.value ? Math.round(pf.byKind[k] / pf.value * 100) : 0;
+  view.innerHTML = `${header('Investimenti', false)}
+  <div class="grid kpis">
+    <div class="card kpi"><div class="label">Valore attuale</div><div class="value num">${fmt(pf.value)}</div></div>
+    <div class="card kpi"><div class="label">Investito</div><div class="value num">${fmt(pf.cost)}</div></div>
+    <div class="card kpi"><div class="label">Guadagno / perdita</div><div class="value num ${pf.pl >= 0 ? 'pos' : 'neg'}">${pf.pl >= 0 ? '+' : ''}${fmt(pf.pl)}</div><div class="sub ${pf.pl >= 0 ? 'pos' : 'neg'}">${pct(pf.plPct)}</div></div>
+    <div class="card kpi"><div class="label">Ripartizione</div><div class="sub" style="font-size:13px;color:var(--text-2);margin-top:6px;line-height:1.6">${Object.entries(kinds).map(([k, l]) => `${l} <b class="num" style="color:var(--text)">${share(k)}%</b>`).join('<br>')}</div></div>
+  </div>
+  <div class="card section">
+    <h2>Posizioni
+      <span style="display:flex;gap:6px"><button class="btn sm" id="ref" ${refreshing ? 'disabled' : ''}><i class="ti ti-refresh"></i>${refreshing ? 'Aggiorno…' : 'Prezzi'}</button><button class="btn sm" id="addH"><i class="ti ti-plus"></i>Aggiungi</button></span>
+    </h2>
+    <div class="list">${pf.rows.map((h) => `<button class="row" data-h="${h.id}">
+      <div class="ico"><i class="ti ti-${h.kind === 'crypto' ? (/^BTC/.test(h.symbol || '') ? 'currency-bitcoin' : /^ETH/.test(h.symbol || '') ? 'currency-ethereum' : 'coin') : h.kind === 'etf' ? 'stack-2' : 'building-bank'}"></i></div>
+      <div style="min-width:0"><div class="t1"><span>${esc(h.name)}</span></div><div class="t2">${esc(h.symbol || 'manuale')} · ${NUM.format(h.quantity)} × ${fmt(h.last_price ?? h.avg_cost)}</div></div>
+      <div><div class="amt num">${fmt(h.value)}</div><div class="small num ${h.pl >= 0 ? 'pos' : 'neg'}" style="text-align:right">${pct(h.plPct)}</div></div>
+    </button>`).join('') || '<div class="empty"><i class="ti ti-chart-line"></i>Aggiungi azioni, ETF o crypto per vederne il valore aggiornato.</div>'}</div>
+    ${last ? `<p class="small muted" style="margin:10px 0 0">Prezzi aggiornati ${new Date(last).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} · fonte Yahoo Finance, convertiti in EUR</p>` : ''}
+  </div>`;
+  $('#addH').onclick = () => holdingSheet();
+  $('#ref').onclick = () => refreshPrices(true);
+  $$('[data-h]', view).forEach((b) => b.onclick = () => holdingSheet(state.holdings.find((h) => h.id === b.dataset.h)));
+  refreshPrices(false);
+}
+
+function viewSettings(view) {
+  const s = state.settings;
+  const cfg = api.cfg;
+  const endpoint = cfg ? `${cfg.url}/rest/v1/rpc/add_wallet_tx` : 'https://TUO-PROGETTO.supabase.co/rest/v1/rpc/add_wallet_tx';
+  view.innerHTML = `${header('Impostazioni', false)}
+  <div class="grid two">
+    <div class="card">
+      <h2>Risparmio</h2>
+      <div class="row2">
+        <label class="field"><span>% fissa delle entrate</span><input type="number" id="sp" value="${s.savings_pct}" min="0" max="100" step="1"></label>
+        <label class="field"><span>Saldo risparmi iniziale</span><input type="number" id="ss" value="${s.savings_start}" step="0.01"></label>
+      </div>
+      <label class="field"><span>Conta i risparmi a partire da</span><input type="month" id="sm" value="${s.start_month || todayKey()}" style="width:100%;height:44px;padding:0 12px;border-radius:12px;border:0.5px solid var(--border-strong);background:var(--surface-2)"></label>
+      <button class="btn primary" id="saveS">Salva</button>
+    </div>
+    <div class="card">
+      <h2>Spese e entrate ricorrenti <button class="link" id="addR">+ Aggiungi</button></h2>
+      <p class="small muted" style="margin:-6px 0 8px">Vengono registrate da sole il giorno indicato di ogni mese.</p>
+      <div class="list">${state.recurring.map((r) => `<button class="row" data-rec="${r.id}"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'repeat'}"></i></div><div><div class="t1"><span>${esc(r.name)}</span>${r.active ? '' : '<span class="pill src">in pausa</span>'}</div><div class="t2">Ogni ${r.day_of_month} del mese · ${esc(cat(r.category_id)?.name || '')}</div></div><div class="amt num ${r.kind === 'income' ? 'pos' : ''}">${fmt(r.amount)}</div></button>`).join('') || '<div class="empty">Affitto, abbonamenti, bollette fisse…</div>'}</div>
+    </div>
+  </div>
+  <div class="card section" id="shortcut">
+    <h2><span><i class="ti ti-device-mobile"></i> Apple Pay · Comandi Rapidi</span></h2>
+    <p class="small muted" style="margin-top:-4px">Ogni pagamento con Apple Wallet viene registrato qui in automatico. Configura l'automazione così (dettagli nella guida):</p>
+    <ol class="steps">
+      <li>Comandi Rapidi → <b>Automazione</b> → <b>+</b> → <b>Wallet</b> (o "Transazione"), scegli le carte e attiva <b>Esegui immediatamente</b>.</li>
+      <li>Aggiungi l'azione <b>Ottieni contenuti dell'URL</b> con questo URL e metodo <b>POST</b>:</li>
+    </ol>
+    <div class="code"><span id="ep">${esc(endpoint)}</span><button class="icon-btn" data-copy="ep" aria-label="Copia"><i class="ti ti-copy"></i></button></div>
+    <ol class="steps" start="3" style="margin-top:10px">
+      <li>Intestazioni: <b>apikey</b> = la tua anon key, <b>Content-Type</b> = application/json</li>
+      <li>Corpo della richiesta <b>JSON</b> con questi campi:</li>
+    </ol>
+    <div class="code" style="display:block;line-height:1.7">p_token: <span id="tk">${esc(s.ingest_token)}</span> <button class="icon-btn" data-copy="tk" aria-label="Copia chiave" style="display:inline-grid;width:28px;height:28px;vertical-align:middle"><i class="ti ti-copy"></i></button><br>p_amount: <i>Input comando → Importo</i><br>p_merchant: <i>Input comando → Esercente</i><br>p_card: <i>Input comando → Carta</i></div>
+    ${cfg ? `<div class="code" style="margin-top:8px"><span id="ak">${esc(cfg.key)}</span><button class="icon-btn" data-copy="ak" aria-label="Copia anon key"><i class="ti ti-copy"></i></button></div><p class="small muted" style="margin:4px 0 0">↑ anon key da usare come intestazione <b>apikey</b></p>` : ''}
+    <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn sm" id="testW"><i class="ti ti-flask"></i>Simula un pagamento</button><button class="btn sm danger" id="rot"><i class="ti ti-key"></i>Rigenera chiave</button></div>
+  </div>
+  <div class="grid two section">
+    <div class="card">
+      <h2>Categorie <button class="link" id="addC">+ Aggiungi</button></h2>
+      <div class="list">${['expense', 'income'].map((k) => `<div class="day-head">${k === 'expense' ? 'Uscite' : 'Entrate'}</div>` + catsOf(k).map((c) => `<button class="row" data-cat="${c.id}" style="padding:6px 4px"><div class="ico"><i class="ti ti-${c.icon}"></i></div><div class="t1"><span>${esc(c.name)}</span></div><i class="ti ti-chevron-right muted"></i></button>`).join('')).join('')}</div>
+    </div>
+    <div class="card">
+      <h2>Regole esercenti</h2>
+      <p class="small muted" style="margin:-6px 0 8px">Quando un pagamento Apple Pay contiene questo testo, prende la categoria indicata. Si creano anche dalla scheda del movimento.</p>
+      <div class="list">${state.category_rules.map((r) => `<div class="row" style="cursor:default"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'tag'}"></i></div><div><div class="t1"><span>"${esc(r.pattern)}"</span></div><div class="t2">→ ${esc(cat(r.category_id)?.name || '?')}</div></div><button class="icon-btn" data-delrule="${r.id}" aria-label="Elimina regola"><i class="ti ti-trash"></i></button></div>`).join('') || '<div class="empty">Nessuna regola</div>'}</div>
+      <h2 style="margin-top:20px">Dati</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" id="csv"><i class="ti ti-download"></i>Esporta CSV</button><button class="btn sm danger" id="out"><i class="ti ti-logout"></i>${api.kind === 'demo' ? 'Esci dalla demo' : 'Esci'}</button></div>
+    </div>
+  </div>`;
+  $('#saveS').onclick = () => safely(async () => { state.settings = await api.updateSettings({ savings_pct: parseNum($('#sp').value), savings_start: parseNum($('#ss').value), start_month: $('#sm').value || todayKey() }); toast('Salvato'); render(); });
+  $('#addR').onclick = () => recurringSheet();
+  $$('[data-rec]', view).forEach((b) => b.onclick = () => recurringSheet(state.recurring.find((r) => r.id === b.dataset.rec)));
+  $('#addC').onclick = () => categorySheet();
+  $$('[data-cat]', view).forEach((b) => b.onclick = () => categorySheet(cat(b.dataset.cat)));
+  $$('[data-delrule]', view).forEach((b) => b.onclick = () => safely(async () => { await api.remove('category_rules', b.dataset.delrule); state.category_rules = state.category_rules.filter((r) => r.id !== b.dataset.delrule); render(); }));
+  $$('[data-copy]', view).forEach((b) => b.onclick = async () => { try { await navigator.clipboard.writeText($('#' + b.dataset.copy).textContent); toast('Copiato'); } catch { toast('Copia non riuscita'); } });
+  $('#rot').onclick = () => { if (confirm('La vecchia chiave smetterà di funzionare: dovrai aggiornarla nel comando rapido. Continuare?')) safely(async () => { state.settings.ingest_token = await api.rotateToken(); render(); toast('Nuova chiave creata'); }); };
+  $('#testW').onclick = () => safely(async () => {
+    if (api.kind === 'demo') {
+      const rule = state.category_rules[0];
+      const row = await api.insert('transactions', { date: new Date().toISOString(), amount: 12.4, kind: 'expense', category_id: null, description: 'Test Apple Pay', card: 'Visa', source: 'wallet', needs_review: true });
+      state.transactions.unshift(row);
+    } else {
+      const res = await fetch(endpoint, { method: 'POST', headers: { apikey: cfg.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ p_token: s.ingest_token, p_amount: '€ 1,00', p_merchant: 'Test Apple Pay', p_card: 'Test' }) });
+      if (!res.ok) throw new Error('Errore ' + res.status + ': ' + (await res.text()));
+      Object.assign(state, await api.loadAll());
+    }
+    toast('Pagamento di prova registrato: lo trovi tra i movimenti');
+  });
+  $('#csv').onclick = exportCsv;
+  $('#out').onclick = async () => { await api.signOut(); location.hash = ''; location.reload(); };
+}
+
+function exportCsv() {
+  const rows = [['data', 'tipo', 'importo', 'categoria', 'descrizione', 'carta', 'origine']];
+  for (const t of [...state.transactions].sort((a, b) => new Date(a.date) - new Date(b.date)))
+    rows.push([isoDate(t.date), t.kind === 'income' ? 'entrata' : 'uscita', String(t.amount).replace('.', ','), cat(t.category_id)?.name || '', t.description || '', t.card || '', t.source]);
+  const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }));
+  a.download = `soldi-${isoDate(new Date())}.csv`; a.click();
+}
+
+/* =========================================================
+   Schede (modali)
+   ========================================================= */
+function sheet(html, onMount) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-wrap';
+  wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>${html}</div>`;
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  document.body.appendChild(wrap);
+  $$('[data-close]', wrap).forEach((b) => b.onclick = close);
+  onMount(wrap, close);
+}
+const closeBtn = '<button class="icon-btn" data-close aria-label="Chiudi"><i class="ti ti-x"></i></button>';
+
+function txSheet(t) {
+  const edit = !!t;
+  let kind = t?.kind || 'expense';
+  let catId = t?.category_id || null;
+  const catGrid = () => catsOf(kind).map((c) => `<button type="button" data-c="${c.id}" class="${c.id === catId ? 'on' : ''}"><i class="ti ti-${c.icon}"></i>${esc(c.name)}</button>`).join('');
+  sheet(`<form id="tf">
+    <h3>${edit ? 'Modifica movimento' : 'Nuovo movimento'} ${closeBtn}</h3>
+    <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
+    <input type="text" class="amount-input num" id="amt" inputmode="decimal" placeholder="0,00" value="${t ? String(t.amount).replace('.', ',') : ''}" aria-label="Importo">
+    <div style="height:12px"></div>
+    <div class="cat-grid" id="cg"></div>
+    <label class="field"><span>Descrizione</span><input type="text" id="desc" value="${esc(t?.description || '')}" placeholder="Esselunga, stipendio, bolletta luce…"></label>
+    <div class="row2"><label class="field"><span>Data</span><input type="date" id="dt" value="${isoDate(t?.date || new Date())}"></label>
+    <label class="field"><span>Carta</span><input type="text" id="card" value="${esc(t?.card || '')}" placeholder="Opzionale"></label></div>
+    <label class="check ${t?.description && t?.source === 'wallet' ? '' : 'hidden'}" id="rememberWrap"><input type="checkbox" id="remember" ${t?.needs_review ? 'checked' : ''}> Usa sempre questa categoria per "${esc(t?.description || '')}"</label>
+    <div class="err" id="err"></div>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div>
+  </form>`, (w, close) => {
+    const drawKind = () => { $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind)); $('#cg', w).innerHTML = catGrid(); $$('[data-c]', w).forEach((b) => b.onclick = () => { catId = b.dataset.c; $('#cg', w).innerHTML = catGrid(); drawKind(); }); };
+    $$('[data-k]', w).forEach((b) => b.onclick = () => { if (kind !== b.dataset.k) { kind = b.dataset.k; catId = null; drawKind(); } });
+    drawKind();
+    if (!edit) setTimeout(() => $('#amt', w).focus(), 50);
+    $('#tf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const amount = parseNum($('#amt', w).value);
+      if (!(amount > 0)) { $('#err', w).textContent = 'Inserisci un importo maggiore di zero.'; return; }
+      if (!catId) { $('#err', w).textContent = 'Scegli una categoria.'; return; }
+      const d = $('#dt', w).value;
+      const keepTime = t && isoDate(t.date) === d;
+      const row = { amount, kind, category_id: catId, description: $('#desc', w).value.trim() || null, card: $('#card', w).value.trim() || null, date: keepTime ? t.date : fromDateInput(d), needs_review: false };
+      if (edit) { Object.assign(t, await api.update('transactions', t.id, row)); }
+      else state.transactions.unshift(await api.insert('transactions', { ...row, source: 'manual' }));
+      if (edit && $('#remember', w).checked && t.description) {
+        const pattern = t.description.toLowerCase().trim();
+        const ex = state.category_rules.find((r) => r.pattern === pattern);
+        if (ex) Object.assign(ex, await api.update('category_rules', ex.id, { category_id: catId }));
+        else state.category_rules.push(await api.insert('category_rules', { pattern, category_id: catId }));
+      }
+      state.month = monthKey(row.date);
+      close(); render(); toast(edit ? 'Movimento aggiornato' : 'Movimento aggiunto');
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare questo movimento?')) safely(async () => { await api.remove('transactions', t.id); state.transactions = state.transactions.filter((x) => x.id !== t.id); close(); render(); }); };
+  });
+}
+
+function recurringSheet(r) {
+  const edit = !!r; let kind = r?.kind || 'expense';
+  const opts = () => catsOf(kind).map((c) => `<option value="${c.id}" ${c.id === r?.category_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  sheet(`<form id="rf"><h3>${edit ? 'Modifica ricorrente' : 'Nuova ricorrente'} ${closeBtn}</h3>
+    <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
+    <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(r?.name || '')}" placeholder="Affitto, Netflix, Stipendio…" required></label>
+    <div class="row2"><label class="field"><span>Importo</span><input type="text" inputmode="decimal" id="a" value="${r ? String(r.amount).replace('.', ',') : ''}" required></label>
+    <label class="field"><span>Giorno del mese</span><input type="number" id="d" min="1" max="31" value="${r?.day_of_month || 1}"></label></div>
+    <label class="field"><span>Categoria</span><select id="c"></select></label>
+    <label class="check"><input type="checkbox" id="act" ${r?.active === false ? '' : 'checked'}> Attiva</label>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    const draw = () => { $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind)); $('#c', w).innerHTML = opts(); };
+    $$('[data-k]', w).forEach((b) => b.onclick = () => { kind = b.dataset.k; draw(); }); draw();
+    $('#rf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const row = { name: $('#n', w).value.trim(), amount: parseNum($('#a', w).value), kind, category_id: $('#c', w).value || null, day_of_month: Math.min(31, Math.max(1, parseInt($('#d', w).value) || 1)), active: $('#act', w).checked };
+      if (edit) Object.assign(r, await api.update('recurring', r.id, row)); else state.recurring.push(await api.insert('recurring', row));
+      await applyRecurring(); close(); render(); toast('Salvato');
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare questa voce ricorrente? I movimenti già registrati restano.')) safely(async () => { await api.remove('recurring', r.id); state.recurring = state.recurring.filter((x) => x.id !== r.id); close(); render(); }); };
+  });
+}
+
+function holdingSheet(h) {
+  const edit = !!h; let kind = h?.kind || 'stock';
+  sheet(`<form id="hf"><h3>${edit ? 'Modifica posizione' : 'Nuova posizione'} ${closeBtn}</h3>
+    <div class="seg" style="margin-bottom:12px"><button type="button" data-k="stock">Azione</button><button type="button" data-k="etf">ETF</button><button type="button" data-k="crypto">Crypto</button></div>
+    <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(h?.name || '')}" placeholder="Apple, VWCE, Bitcoin…" required></label>
+    <label class="field"><span>Simbolo Yahoo Finance</span><input type="text" id="s" value="${esc(h?.symbol || '')}" placeholder="AAPL · VWCE.DE · ENI.MI · BTC-EUR" autocapitalize="characters" autocorrect="off"></label>
+    <p class="small muted" style="margin:-6px 0 12px" id="hint"></p>
+    <div class="row2"><label class="field"><span>Quantità</span><input type="text" inputmode="decimal" id="q" value="${h ? String(h.quantity).replace('.', ',') : ''}" required></label>
+    <label class="field"><span>Prezzo medio di carico (€)</span><input type="text" inputmode="decimal" id="c" value="${h ? String(h.avg_cost).replace('.', ',') : ''}" required></label></div>
+    <label class="field"><span>Prezzo attuale (€) · si aggiorna da solo se c'è il simbolo</span><input type="text" inputmode="decimal" id="p" value="${h?.last_price != null ? String(round2(h.last_price)).replace('.', ',') : ''}" placeholder="Opzionale"></label>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    const hints = { stock: 'Borsa italiana: aggiungi .MI (ENI.MI). USA: solo il ticker (AAPL).', etf: 'Xetra: .DE (VWCE.DE) · Milano: .MI (SWDA.MI).', crypto: 'Usa la coppia in euro: BTC-EUR, ETH-EUR, SOL-EUR.' };
+    const draw = () => { $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind)); $('#hint', w).textContent = hints[kind]; };
+    $$('[data-k]', w).forEach((b) => b.onclick = () => { kind = b.dataset.k; draw(); }); draw();
+    $('#hf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const p = $('#p', w).value.trim();
+      const row = { name: $('#n', w).value.trim(), symbol: $('#s', w).value.trim().toUpperCase() || null, kind, quantity: parseNum($('#q', w).value), avg_cost: parseNum($('#c', w).value) };
+      if (p) { row.last_price = parseNum(p); row.price_updated_at = new Date().toISOString(); }
+      let saved;
+      if (edit) saved = Object.assign(h, await api.update('holdings', h.id, row)); else { saved = await api.insert('holdings', row); state.holdings.push(saved); }
+      close(); render();
+      if (saved.symbol && !p) { saved.price_updated_at = null; refreshPrices(true); }
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare questa posizione?')) safely(async () => { await api.remove('holdings', h.id); state.holdings = state.holdings.filter((x) => x.id !== h.id); close(); render(); }); };
+  });
+}
+
+function goalSheet(g) {
+  const edit = !!g;
+  sheet(`<form id="gf"><h3>${edit ? 'Modifica obiettivo' : 'Nuovo obiettivo'} ${closeBtn}</h3>
+    <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(g?.name || '')}" placeholder="Fondo emergenza, viaggio, auto…" required></label>
+    <div class="row2"><label class="field"><span>Obiettivo (€)</span><input type="text" inputmode="decimal" id="t" value="${g ? String(g.target).replace('.', ',') : ''}" required></label>
+    <label class="field"><span>Priorità (1 = prima)</span><input type="number" id="o" min="1" value="${g?.sort || state.goals.length + 1}"></label></div>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    $('#gf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const row = { name: $('#n', w).value.trim(), target: parseNum($('#t', w).value), sort: parseInt($('#o', w).value) || 1 };
+      if (!(row.target > 0)) return toast('Inserisci un importo valido');
+      if (edit) Object.assign(g, await api.update('goals', g.id, row)); else state.goals.push(await api.insert('goals', row));
+      close(); render();
+    }); };
+    if (edit) $('#del', w).onclick = () => safely(async () => { await api.remove('goals', g.id); state.goals = state.goals.filter((x) => x.id !== g.id); close(); render(); });
+  });
+}
+
+const ICONS = ['home', 'shopping-cart', 'bolt', 'repeat', 'car', 'tools-kitchen-2', 'user', 'heart', 'dots', 'briefcase', 'arrows-exchange', 'plus', 'coffee', 'gift', 'plane', 'school', 'paw', 'device-gamepad-2', 'shirt', 'gas-station', 'phone', 'wifi', 'building-bank', 'beer', 'baby-carriage', 'tool', 'receipt-tax', 'pill', 'ticket', 'book'];
+function categorySheet(c) {
+  const edit = !!c; let kind = c?.kind || 'expense'; let icon = c?.icon || 'tag';
+  sheet(`<form id="cf"><h3>${edit ? 'Modifica categoria' : 'Nuova categoria'} ${closeBtn}</h3>
+    <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
+    <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(c?.name || '')}" required></label>
+    <div class="cat-grid" id="ig" style="grid-template-columns:repeat(6,1fr)"></div>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    const draw = () => {
+      $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind));
+      $('#ig', w).innerHTML = ICONS.map((i) => `<button type="button" data-i="${i}" class="${i === icon ? 'on' : ''}" aria-label="${i}"><i class="ti ti-${i}"></i></button>`).join('');
+      $$('[data-i]', w).forEach((b) => b.onclick = () => { icon = b.dataset.i; draw(); });
+    };
+    $$('[data-k]', w).forEach((b) => b.onclick = () => { kind = b.dataset.k; draw(); }); draw();
+    $('#cf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const row = { name: $('#n', w).value.trim(), kind, icon };
+      if (edit) Object.assign(c, await api.update('categories', c.id, row)); else state.categories.push(await api.insert('categories', { ...row, sort: 99 }));
+      close(); render();
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare la categoria? I movimenti resteranno "da classificare".')) safely(async () => {
+      await api.remove('categories', c.id); state.categories = state.categories.filter((x) => x.id !== c.id);
+      state.transactions.forEach((t) => { if (t.category_id === c.id) t.category_id = null; });
+      state.category_rules = state.category_rules.filter((r) => r.category_id !== c.id);
+      close(); render(); }); };
+  });
+}
+
+boot();
