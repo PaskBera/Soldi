@@ -257,7 +257,7 @@ async function startApp() {
 function renderSetup() {
   root.innerHTML = `
   <div class="auth"><div class="card">
-    <img class="logo" src="icons/icon-192.png" alt="">
+    <img class="logo" src="icon-192.png" alt="">
     <h1>Soldi</h1>
     <p class="muted">Collega il tuo progetto Supabase per salvare i dati online, oppure prova l'app con dati di esempio.</p>
     <label class="field"><span>Project URL</span><input id="u" type="text" placeholder="https://abcd.supabase.co" autocapitalize="off" autocorrect="off"></label>
@@ -280,7 +280,7 @@ function renderAuth() {
   const draw = () => {
     root.innerHTML = `
     <div class="auth"><form class="card" id="f">
-      <img class="logo" src="icons/icon-192.png" alt="">
+      <img class="logo" src="icon-192.png" alt="">
       <h1>${signup ? 'Crea account' : 'Bentornato'}</h1>
       <p class="muted">${signup ? 'Una volta sola: poi resti collegato.' : 'Accedi per vedere i tuoi conti.'}</p>
       <label class="field"><span>Email</span><input id="e" type="email" autocomplete="email" required></label>
@@ -321,7 +321,7 @@ function renderShell() {
   const links = ROUTES.map(([r, l, i]) => `<a href="#/${r}" data-r="${r}"><i class="ti ti-${i}" aria-hidden="true"></i><span>${l}</span></a>`).join('');
   root.innerHTML = `
   <div class="app">
-    <nav class="side"><div class="brand"><img src="icons/icon-192.png" alt="">Soldi</div>${links}</nav>
+    <nav class="side"><div class="brand"><img src="icon-192.png" alt="">Soldi</div>${links}</nav>
     <main id="view"></main>
   </div>
   <nav class="tabbar">${links}</nav>
