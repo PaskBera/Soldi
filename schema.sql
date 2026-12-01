@@ -104,6 +104,13 @@ begin
   end loop;
 end $$;
 
+-- ---------- Permessi sulle tabelle (i progetti Supabase recenti non li danno più in automatico) ----------
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on
+  public.settings, public.categories, public.recurring, public.transactions,
+  public.category_rules, public.holdings, public.goals
+to authenticated;
+
 -- ---------- Primo avvio: impostazioni + categorie di base ----------
 create or replace function public.init_user()
 returns void
