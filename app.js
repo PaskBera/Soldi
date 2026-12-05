@@ -573,10 +573,14 @@ function viewSavings(view) {
   </div>
   <div class="card section">
     <h2>Storico mensile</h2>
-    <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px;min-width:460px">
+    <div class="hist-table" style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px;min-width:460px">
       <thead><tr class="muted small" style="text-align:right"><th style="text-align:left;font-weight:500;padding:6px 0">Mese</th><th style="font-weight:500">Entrate</th><th style="font-weight:500">Uscite</th><th style="font-weight:500">Quota</th><th style="font-weight:500">Extra</th><th style="font-weight:500">Risparmio</th></tr></thead>
       <tbody>${[...sh.months].reverse().map((x) => `<tr style="text-align:right;border-top:0.5px solid var(--border)"><td style="text-align:left;padding:8px 0;text-transform:capitalize">${monthLabel(x.key, { month: 'short', year: '2-digit' })}</td><td class="num">${fmt0(x.income)}</td><td class="num">${fmt0(x.expense)}</td><td class="num">${fmt0(x.quota)}</td><td class="num ${x.extra < 0 ? 'neg' : ''}">${fmt0(x.extra)}</td><td class="num ${x.net < 0 ? 'neg' : ''}"><b>${fmt0(x.net)}</b></td></tr>`).join('')}</tbody>
     </table></div>
+    <div class="hist-list">${[...sh.months].reverse().map((x) => `<div class="hist-row">
+      <div class="hist-top"><span class="hist-month">${monthLabel(x.key)}</span><b class="num ${x.net < 0 ? 'neg' : ''}">${fmt0(x.net)}</b></div>
+      <div class="hist-sub num"><span>Entrate ${fmt0(x.income)}</span> · <span>Uscite ${fmt0(x.expense)}</span> · <span>Quota ${fmt0(x.quota)}</span> · <span>Extra ${fmt0(x.extra)}</span></div>
+    </div>`).join('')}</div>
   </div>`;
   bindMonth(view);
   const r = $('#pct'); r.oninput = () => { $('#pv').textContent = r.value + '%'; };
