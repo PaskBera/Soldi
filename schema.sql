@@ -51,13 +51,17 @@ create table if not exists public.transactions (
   category_id      uuid references public.categories(id) on delete set null,
   description      text,
   card             text,
-  source           text not null default 'manual' check (source in ('manual','wallet','recurring')),
+  source           text not null default 'manual',
   recurring_id     uuid references public.recurring(id) on delete set null,
   recurring_month  text,
   needs_review     boolean not null default false,
   created_at       timestamptz not null default now(),
   unique (recurring_id, recurring_month)
 );
+-- origine del movimento (aggiunto 'import' per gli estratti conto della banca)
+alter table public.transactions drop constraint if exists transactions_source_check;
+alter table public.transactions add constraint transactions_source_check
+  check (source in ('manual','wallet','recurring','import'));
 create index if not exists transactions_user_date on public.transactions (user_id, date desc);
 
 -- ---------- Regole: esercente → categoria (per Apple Pay) ----------

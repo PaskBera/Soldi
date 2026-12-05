@@ -358,10 +358,10 @@ function txRow(t) {
   const c = cat(t.category_id);
   const icon = c?.icon || (t.kind === 'income' ? 'plus' : 'question-mark');
   const d = new Date(t.date);
-  const meta = [t.needs_review ? null : (c?.name || 'Da classificare'), d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })];
+  const meta = [t.needs_review ? null : (c?.name || 'Da classificare'), t.source === 'import' ? null : d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })];
   if (t.card) meta.push(t.card);
   const metaTxt = meta.filter(Boolean);
-  const src = t.source === 'wallet' ? '<span class="pill src"><i class="ti ti-device-mobile"></i>Apple Pay</span>' : t.source === 'recurring' ? '<span class="pill src"><i class="ti ti-repeat"></i></span>' : '';
+  const src = t.source === 'wallet' ? '<span class="pill src"><i class="ti ti-device-mobile"></i>Apple Pay</span>' : t.source === 'recurring' ? '<span class="pill src"><i class="ti ti-repeat"></i></span>' : t.source === 'import' ? '<span class="pill src"><i class="ti ti-building-bank"></i>Banca</span>' : '';
   return `<button class="row" data-tx="${t.id}">
     <div class="ico"><i class="ti ti-${icon}"></i></div>
     <div style="min-width:0"><div class="t1"><span>${esc(t.description || c?.name || 'Movimento')}</span></div><div class="t2">${t.needs_review ? '<span class="pill">da classificare</span> ' : ''}${src} ${esc(metaTxt.join(' · '))}</div></div>
@@ -429,7 +429,7 @@ function viewHome(view) {
   const diff = prev.expense ? (m.expense - prev.expense) / prev.expense * 100 : 0;
 
   view.innerHTML = `${header('Home')}
-  ${review ? `<button class="banner" id="rev"><i class="ti ti-alert-circle"></i><div><b>${review} ${review === 1 ? 'pagamento' : 'pagamenti'} Apple Pay da classificare.</b><br>Tocca per assegnare la categoria.</div></button>` : ''}
+  ${review ? `<button class="banner" id="rev"><i class="ti ti-alert-circle"></i><div><b>${review} ${review === 1 ? 'movimento' : 'movimenti'} da classificare.</b><br>Tocca per assegnare la categoria.</div></button>` : ''}
   <div class="grid kpis">
     <div class="card kpi"><div class="label"><i class="ti ti-arrow-down-left"></i>Entrate</div><div class="value num pos">${fmt(m.income)}</div><div class="sub">${esc(inc)}</div></div>
     <div class="card kpi"><div class="label"><i class="ti ti-arrow-up-right"></i>Uscite</div><div class="value num">${fmt(m.expense)}</div><div class="sub">${prev.expense ? `${pct(diff)} sul mese scorso` : m.income ? `${Math.round(m.expense / m.income * 100)}% delle entrate` : '—'}</div></div>
