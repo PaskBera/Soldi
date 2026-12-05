@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '8 · 5 dic 2026';
+const APP_VERSION = '9 · 5 dic 2026';
 
 /* =========================================================
    Utilità
@@ -330,6 +330,7 @@ function renderShell() {
   <button class="fab" id="fab" aria-label="Aggiungi movimento"><i class="ti ti-plus"></i></button>
   ${api.kind === 'demo' ? '<div class="demo-flag">Demo</div>' : ''}`;
   $('#fab').onclick = () => txSheet();
+  $$('nav a[data-r="movimenti"]').forEach((a) => a.addEventListener('click', () => { state.filter = 'all'; state.query = ''; if (route() === 'movimenti') render(); }));
 }
 
 function render() {
@@ -433,10 +434,10 @@ function catBreakdown(byCat) {
 
   const rows = entries.map(([id, v]) => {
     const c = cat(id), p = v / total * 100;
-    return `<div class="bar-row" title="${esc(nameOf(id))}: ${fmt(v)} (${fmtPct(p)})">
+    return `<button type="button" class="bar-row link-row" data-cat-filter="${esc(id)}" aria-label="${esc(nameOf(id))}: ${fmt(v)}, ${fmtPct(p)}. Vedi i movimenti">
       <div class="ico"><i class="ti ti-${c?.icon || 'question-mark'}"></i></div>
       <div><div class="name"><span>${esc(nameOf(id))}</span><span class="pct num">${fmtPct(p)}</span></div><div class="track"><div class="fill" style="width:${Math.max(1.5, p)}%;background:${slots[id] || OTHER_COLOR}"></div></div></div>
-      <div class="amt num">${fmt(v)}</div></div>`;
+      <div class="amt num">${fmt(v)}</div><i class="ti ti-chevron-right row-chev" aria-hidden="true"></i></button>`;
   }).join('');
 
   return `<div class="breakdown">
@@ -512,6 +513,7 @@ function viewHome(view) {
     </div>
   </div>`;
   bindMonth(view); bindTxRows(view);
+  $$('[data-cat-filter]', view).forEach((b) => b.onclick = () => { state.filter = 'cat:' + b.dataset.catFilter; state.query = ''; location.hash = '#/movimenti'; });
   if ($('#rev', view)) $('#rev', view).onclick = () => { state.filter = 'review'; location.hash = '#/movimenti'; };
 }
 
@@ -519,18 +521,21 @@ function viewTx(view) {
   const m = monthStats(state.month);
   let list = state.filter === 'review' ? state.transactions.filter((t) => t.needs_review) : m.list;
   if (state.filter === 'expense' || state.filter === 'income') list = list.filter((t) => t.kind === state.filter);
-  else if (state.filter.startsWith('cat:')) list = list.filter((t) => t.category_id === state.filter.slice(4));
+  else if (state.filter.startsWith('cat:')) { const id = state.filter.slice(4); list = list.filter((t) => (id === 'none' ? !t.category_id : t.category_id === id)); }
   const q = state.query.trim().toLowerCase();
   if (q) list = list.filter((t) => `${t.description || ''} ${cat(t.category_id)?.name || ''} ${t.card || ''}`.toLowerCase().includes(q));
   list = [...list].sort((a, b) => new Date(b.date) - new Date(a.date));
   const groups = {};
   for (const t of list) (groups[isoDate(t.date)] ||= []).push(t);
-  const opts = [['all', 'Tutti'], ['expense', 'Uscite'], ['income', 'Entrate'], ['review', 'Da classificare'], ...state.categories.map((c) => [`cat:${c.id}`, c.name])];
+  const opts = [['all', 'Tutti'], ['expense', 'Uscite'], ['income', 'Entrate'], ['review', 'Da classificare'], ['cat:none', 'Senza categoria'], ...state.categories.map((c) => [`cat:${c.id}`, c.name])];
+  const catId = state.filter.startsWith('cat:') ? state.filter.slice(4) : null;
+  const catName = catId ? (catId === 'none' ? 'Senza categoria' : cat(catId)?.name || 'Categoria') : null;
   view.innerHTML = `${header('Movimenti', state.filter !== 'review')}
   <div class="toolbar">
     <input type="search" id="q" placeholder="Cerca esercente o categoria" value="${esc(state.query)}">
     <select id="flt">${opts.map(([v, l]) => `<option value="${v}" ${state.filter === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
   </div>
+  ${catName ? `<div class="filter-chip"><i class="ti ti-${catId === 'none' ? 'question-mark' : cat(catId)?.icon || 'tag'}" aria-hidden="true"></i><span>Solo <b>${esc(catName)}</b> · ${monthLabel(state.month)}</span><button class="icon-btn" id="clearFlt" aria-label="Mostra tutti i movimenti"><i class="ti ti-x"></i></button></div>` : ''}
   <div class="grid kpis" style="margin-bottom:12px">
     <div class="card kpi"><div class="label">Entrate</div><div class="value num pos" style="font-size:20px">${fmt(list.filter((t) => t.kind === 'income').reduce((s, t) => s + Number(t.amount), 0))}</div></div>
     <div class="card kpi"><div class="label">Uscite</div><div class="value num" style="font-size:20px">${fmt(list.filter((t) => t.kind === 'expense').reduce((s, t) => s + Number(t.amount), 0))}</div></div>
@@ -540,6 +545,7 @@ function viewTx(view) {
   </div>`;
   bindMonth(view); bindTxRows(view);
   $('#flt').onchange = (e) => { state.filter = e.target.value; render(); };
+  if ($('#clearFlt', view)) $('#clearFlt', view).onclick = () => { state.filter = 'all'; render(); };
   $('#q').oninput = (e) => { state.query = e.target.value; const pos = e.target.selectionStart; render(); const i = $('#q'); i.focus(); i.setSelectionRange(pos, pos); };
 }
 
