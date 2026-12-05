@@ -22,7 +22,20 @@
   <script type="module" src="app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+      window.addEventListener('load', async () => {
+        try {
+          const hadController = !!navigator.serviceWorker.controller;
+          const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+          // controlla se c'è una nuova versione ogni volta che riapri l'app
+          document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+          // quando la nuova versione è pronta, ricarica (ma non mentre stai inserendo qualcosa)
+          let reloading = false;
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+            if (!hadController || reloading || document.querySelector('.sheet-wrap')) return;
+            reloading = true; location.reload();
+          });
+        } catch {}
+      });
     }
   </script>
 </body>

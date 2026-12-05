@@ -1,5 +1,7 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
+const APP_VERSION = '8 · 5 dic 2026';
+
 /* =========================================================
    Utilità
    ========================================================= */
@@ -685,6 +687,7 @@ function viewSettings(view) {
       <div class="list">${state.category_rules.map((r) => `<div class="row" style="cursor:default"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'tag'}"></i></div><div><div class="t1"><span>"${esc(r.pattern)}"</span></div><div class="t2">→ ${esc(cat(r.category_id)?.name || '?')}</div></div><button class="icon-btn" data-delrule="${r.id}" aria-label="Elimina regola"><i class="ti ti-trash"></i></button></div>`).join('') || '<div class="empty">Nessuna regola</div>'}</div>
       <h2 style="margin-top:20px">Dati</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" id="csv"><i class="ti ti-download"></i>Esporta CSV</button><button class="btn sm danger" id="out"><i class="ti ti-logout"></i>${api.kind === 'demo' ? 'Esci dalla demo' : 'Esci'}</button></div>
+      <p class="small muted" style="margin:12px 0 0">Versione app ${APP_VERSION}</p>
     </div>
   </div>`;
   $('#saveS').onclick = () => safely(async () => { state.settings = await api.updateSettings({ savings_pct: parseNum($('#sp').value), savings_start: parseNum($('#ss').value), start_month: $('#sm').value || todayKey() }); toast('Salvato'); render(); });
