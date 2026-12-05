@@ -39,6 +39,10 @@
   --s-income: #338ced;
   --s-expense: #e76624;
   --s-bar: #338ced;
+  --c1: #338ced;
+  --c2: #e76624;
+  --c3: #00a888;
+  --c-other: #737884;
 
   --radius: 24px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
@@ -179,6 +183,25 @@ main { padding: calc(var(--safe-t) + 14px) 16px calc(var(--safe-b) + 112px); max
 
 .progress { height: 10px; background: rgba(255,255,255,.08); border-radius: 6px; overflow: hidden; box-shadow: inset 0 1px 2px rgba(0,0,0,.3); }
 .progress > div { height: 100%; border-radius: 6px; background: linear-gradient(90deg, #2fbf93, var(--accent)); box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
+
+/* ---------- Torta delle uscite ---------- */
+.breakdown { display: grid; gap: 14px; }
+.donut { position: relative; width: 172px; height: 172px; margin: 2px auto 0; }
+.donut svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.donut .slice { cursor: pointer; transition: opacity .18s, stroke-width .18s; }
+.donut.focus .slice { opacity: .4; }
+.donut.focus .slice.on { opacity: 1; stroke-width: 24px !important; }
+.donut-center { position: absolute; inset: 30px; display: grid; place-content: center; text-align: center; pointer-events: none; }
+.donut-a { font-size: 12px; color: var(--text-2); max-width: 104px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0 auto; }
+.donut-b { font-size: 19px; font-weight: 650; letter-spacing: -.02em; margin: 1px 0; }
+.donut-c { font-size: 11px; color: var(--text-3); max-width: 108px; margin: 0 auto; }
+.bar-row .name .pct { color: var(--text-2); font-size: 13px; flex: none; }
+.bar-row .name span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-row > div:nth-child(2) { min-width: 0; }
+@media (min-width: 1100px) {
+  .breakdown { grid-template-columns: 172px minmax(0, 1fr); align-items: start; gap: 18px; }
+  .donut { margin-top: 6px; }
+}
 
 /* ---------- Grafico ---------- */
 .chart { position: relative; }

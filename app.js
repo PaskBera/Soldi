@@ -370,17 +370,77 @@ function txRow(t) {
 }
 function bindTxRows(view) { $$('[data-tx]', view).forEach((b) => b.onclick = () => txSheet(state.transactions.find((t) => t.id === b.dataset.tx))); }
 
-function catBars(byCat, kind = 'expense') {
-  const entries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+/* Colori del grafico a torta: fissi per categoria (non cambiano da un mese all'altro).
+   Solo 3 tinte, scelte perché restano distinguibili tra loro anche per chi non vede bene i colori;
+   le altre categorie finiscono nella fetta grigia "Altre categorie". */
+const SLICE_COLORS = ['var(--c1)', 'var(--c2)', 'var(--c3)'];
+const OTHER_COLOR = 'var(--c-other)';
+const fmtPct = (p) => (p >= 10 ? Math.round(p).toLocaleString('it-IT') : p < 0.05 ? '<0,1' : (Math.round(p * 10) / 10).toLocaleString('it-IT')) + '%';
+
+function colorSlots() {
+  const tot = {};
+  for (const t of state.transactions) if (t.kind === 'expense' && t.category_id) tot[t.category_id] = (tot[t.category_id] || 0) + Number(t.amount);
+  const top = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, SLICE_COLORS.length).map(([id]) => id);
+  return Object.fromEntries(top.map((id, i) => [id, SLICE_COLORS[i]]));
+}
+
+function catBreakdown(byCat) {
+  const entries = Object.entries(byCat).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
   if (!entries.length) return `<div class="empty"><i class="ti ti-receipt-off"></i>Nessun movimento questo mese</div>`;
-  const max = entries[0][1];
-  return entries.map(([id, v]) => {
-    const c = cat(id);
-    return `<div class="bar-row" title="${esc(c?.name || 'Da classificare')}: ${fmt(v)}">
+  const total = entries.reduce((s, [, v]) => s + v, 0);
+  const slots = colorSlots();
+  const nameOf = (id) => cat(id)?.name || 'Da classificare';
+
+  // fette in ordine fisso (prima le categorie colorate, poi il grigio), così i colori vicini sono sempre gli stessi
+  const slices = Object.keys(slots).filter((id) => byCat[id] > 0).map((id) => ({ v: byCat[id], color: slots[id], label: nameOf(id), sub: '' }));
+  const rest = entries.filter(([id]) => !slots[id]);
+  if (rest.length) slices.push({
+    v: rest.reduce((s, [, v]) => s + v, 0), color: OTHER_COLOR,
+    label: rest.length === 1 ? nameOf(rest[0][0]) : 'Altre categorie',
+    sub: rest.length === 1 ? '' : `${rest.length} categorie`,
+  });
+
+  const R = 62, SW = 20, C = 2 * Math.PI * R, GAP = slices.length > 1 ? 2 : 0;
+  let offset = 0;
+  const arcs = slices.map((sl, i) => {
+    const len = sl.v / total * C, dash = Math.max(0, len - GAP);
+    const el = `<circle class="slice" data-s="${i}" cx="80" cy="80" r="${R}" style="fill:none;stroke:${sl.color};stroke-width:${SW}px" stroke-dasharray="${dash} ${C - dash}" stroke-dashoffset="${-offset}" transform="rotate(-90 80 80)"/>`;
+    offset += len;
+    return el;
+  }).join('');
+  const aria = 'Uscite per categoria: ' + slices.map((sl) => `${sl.label} ${fmtPct(sl.v / total * 100)}`).join(', ');
+  const center = (a, b, c) => `<div class="donut-a">${a}</div><div class="donut-b num">${b}</div><div class="donut-c">${c}</div>`;
+  const idle = center('Totale', fmt(total), 'uscite del mese');
+
+  setTimeout(() => {
+    const el = $('#donut'); if (!el) return;
+    const mid = $('.donut-center', el);
+    const show = (i) => {
+      const sl = slices[i];
+      el.classList.add('focus');
+      $$('.slice', el).forEach((c) => c.classList.toggle('on', c.dataset.s === String(i)));
+      mid.innerHTML = center(esc(sl.label), fmtPct(sl.v / total * 100), `${fmt(sl.v)}${sl.sub ? ' · ' + sl.sub : ''}`);
+    };
+    const reset = () => { el.classList.remove('focus'); $$('.slice', el).forEach((c) => c.classList.remove('on')); mid.innerHTML = idle; };
+    $$('.slice', el).forEach((c) => {
+      c.addEventListener('mouseenter', () => show(Number(c.dataset.s)));
+      c.addEventListener('click', (e) => { e.stopPropagation(); c.classList.contains('on') ? reset() : show(Number(c.dataset.s)); });
+    });
+    el.addEventListener('mouseleave', reset);
+  });
+
+  const rows = entries.map(([id, v]) => {
+    const c = cat(id), p = v / total * 100;
+    return `<div class="bar-row" title="${esc(nameOf(id))}: ${fmt(v)} (${fmtPct(p)})">
       <div class="ico"><i class="ti ti-${c?.icon || 'question-mark'}"></i></div>
-      <div><div class="name"><span>${esc(c?.name || 'Da classificare')}</span></div><div class="track"><div class="fill" style="width:${Math.max(2, Math.round(v / max * 100))}%"></div></div></div>
+      <div><div class="name"><span>${esc(nameOf(id))}</span><span class="pct num">${fmtPct(p)}</span></div><div class="track"><div class="fill" style="width:${Math.max(1.5, p)}%;background:${slots[id] || OTHER_COLOR}"></div></div></div>
       <div class="amt num">${fmt(v)}</div></div>`;
   }).join('');
+
+  return `<div class="breakdown">
+    <div class="donut" id="donut"><svg viewBox="0 0 160 160" role="img" aria-label="${esc(aria)}">${arcs}</svg><div class="donut-center">${idle}</div></div>
+    <div class="breakdown-list">${rows}</div>
+  </div>`;
 }
 
 function trendChart(endKey) {
@@ -391,7 +451,7 @@ function trendChart(endKey) {
   const y = (v) => H - padB - (v / top) * (H - padB - padT);
   const gw = (W - padL) / 6, bw = Math.min(22, gw / 3.2);
   const bar = (x, v, color) => { const h = Math.max(0, H - padB - y(v)); if (h < 0.5) return ''; const r = Math.min(4, h, bw / 2); const yy = H - padB - h;
-    return `<path d="M${x},${H - padB} V${yy + r} Q${x},${yy} ${x + r},${yy} H${x + bw - r} Q${x + bw},${yy} ${x + bw},${yy + r} V${H - padB} Z" fill="${color}"/>`; };
+    return `<path d="M${x},${H - padB} V${yy + r} Q${x},${yy} ${x + r},${yy} H${x + bw - r} Q${x + bw},${yy} ${x + bw},${yy + r} V${H - padB} Z" style="fill:${color}"/>`; };
   const ticks = [0, top / 2, top];
   let svg = ticks.map((t) => `<line class="gridline" x1="${padL}" x2="${W}" y1="${y(t)}" y2="${y(t)}"/><text class="axis" x="${padL - 6}" y="${y(t) + 4}" text-anchor="end">${t >= 1000 ? (t / 1000).toLocaleString('it-IT') + 'k' : t}</text>`).join('');
   months.forEach((m, i) => {
@@ -437,7 +497,7 @@ function viewHome(view) {
     <div class="card kpi"><div class="label"><i class="ti ti-chart-line"></i>Investimenti</div><div class="value num">${fmt0(pf.value)}</div><div class="sub ${pf.pl >= 0 ? 'pos' : 'neg'}">${pf.cost ? `${pct(pf.plPct)} · ${pf.pl >= 0 ? '+' : ''}${fmt0(pf.pl)}` : 'Aggiungi le tue posizioni'}</div></div>
   </div>
   <div class="grid two section">
-    <div class="card"><h2>Uscite per categoria</h2>${catBars(m.byCat)}</div>
+    <div class="card"><h2>Uscite per categoria</h2>${catBreakdown(m.byCat)}</div>
     <div class="card"><h2>Ultimi 6 mesi</h2>${trendChart(state.month)}</div>
   </div>
   <div class="grid two section">
