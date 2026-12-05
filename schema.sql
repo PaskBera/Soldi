@@ -172,9 +172,11 @@ end $$;
 
 -- ---------- Endpoint per Comandi Rapidi (Apple Pay) ----------
 -- POST https://<progetto>.supabase.co/rest/v1/rpc/add_wallet_tx
+-- La chiave è accettata anche con spazi, a capo o testo intorno (capita incollando su iPhone).
+drop function if exists public.add_wallet_tx(uuid, text, text, text);
 create or replace function public.add_wallet_tx(
-  p_token    uuid,
-  p_amount   text,
+  p_token    text,
+  p_amount   text default null,
   p_merchant text default null,
   p_card     text default null
 )
@@ -184,20 +186,27 @@ security definer
 set search_path = public
 as $$
 declare
+  v_tok uuid;
   v_user uuid;
   v_amount numeric;
   v_cat uuid;
   v_cat_name text;
   v_id uuid;
+  v_match text;
 begin
-  select user_id into v_user from settings where ingest_token = p_token;
+  v_match := substring(lower(coalesce(p_token, '')) from '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}');
+  if v_match is not null then
+    v_tok := v_match::uuid;
+    select user_id into v_user from settings where ingest_token = v_tok;
+  end if;
   if v_user is null then
-    raise exception 'Token non valido' using errcode = '28000';
+    raise exception 'Token non valido: ricopia la chiave personale da Soldi, sezione Altro' using errcode = '28000';
   end if;
 
   v_amount := parse_amount(p_amount);
   if v_amount is null or v_amount = 0 then
-    raise exception 'Importo non valido: %', p_amount using errcode = '22023';
+    raise exception 'Importo non valido (%): collega p_amount a Input comando rapido, Tipo Transazione, Importo',
+      coalesce(nullif(trim(p_amount), ''), 'vuoto') using errcode = '22023';
   end if;
 
   select r.category_id, c.name into v_cat, v_cat_name
@@ -211,15 +220,10 @@ begin
   values (v_user, v_amount, 'expense', v_cat, nullif(trim(p_merchant), ''), nullif(trim(p_card), ''), 'wallet', v_cat is null)
   returning id into v_id;
 
-  return json_build_object(
-    'ok', true,
-    'id', v_id,
-    'importo', v_amount,
-    'categoria', coalesce(v_cat_name, 'da classificare')
-  );
+  return json_build_object('ok', true, 'id', v_id, 'importo', v_amount, 'categoria', coalesce(v_cat_name, 'da classificare'));
 end $$;
-revoke all on function public.add_wallet_tx(uuid, text, text, text) from public;
-grant execute on function public.add_wallet_tx(uuid, text, text, text) to anon, authenticated;
+revoke all on function public.add_wallet_tx(text, text, text, text) from public;
+grant execute on function public.add_wallet_tx(text, text, text, text) to anon, authenticated;
 
 -- ---------- Rigenera la chiave per Comandi Rapidi ----------
 create or replace function public.rotate_ingest_token()
