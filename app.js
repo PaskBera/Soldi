@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '9 · 5 dic 2026';
+const APP_VERSION = '10 · 6 dic 2026';
 
 /* =========================================================
    Utilità
@@ -146,7 +146,7 @@ function seedDemo() {
   add(cur, now.getDate(), 4.2, 'expense', null, 'Caffè Vergnano', { source: 'wallet', card: 'Visa', review: true });
   add(cur, Math.max(1, now.getDate() - 1), 23.5, 'expense', null, 'IKEA', { source: 'wallet', card: 'Revolut', review: true });
   return {
-    settings: { user_id: 'demo', savings_pct: 20, savings_start: 800, start_month: start, ingest_token: uid() },
+    settings: { user_id: 'demo', savings_pct: 20, savings_start: 800, start_month: start, ingest_token: uid(), cc_name: 'Visa', cc_limit: 1500, cc_debit_day: 15 },
     categories: cats, recurring, transactions: tx,
     category_rules: [{ id: uid(), pattern: 'esselunga', category_id: C['Spesa'] }, { id: uid(), pattern: 'trenitalia', category_id: C['Trasporti'] }],
     holdings: [
@@ -217,6 +217,47 @@ async function applyRecurring() {
       state.transactions.unshift(row);
     } catch (e) { if (e?.code !== '23505') console.warn(e); }
   }
+}
+
+/* ---------- Carta di credito ----------
+   Le spese con la carta contano nel giorno in cui le fai; il conto le paga
+   il giorno `cc_debit_day` del mese dopo (quell'addebito non è una spesa). */
+const ccOn = () => !!((state.settings.cc_name || '').trim() && Number(state.settings.cc_limit) > 0);
+const isCreditName = (name) => ccOn() && !!name && name.toLowerCase().includes(state.settings.cc_name.trim().toLowerCase());
+const isCredit = (t) => t.kind === 'expense' && isCreditName(t.card);
+const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+function ccDebitDate(key) {
+  const next = addMonths(key, 1); const [y, m] = next.split('-').map(Number);
+  return new Date(y, m - 1, Math.min(Number(state.settings.cc_debit_day) || 15, daysInMonth(next)));
+}
+function ccCycle(key) {
+  const list = state.transactions.filter((t) => isCredit(t) && monthKey(t.date) === key).sort((a, b) => new Date(b.date) - new Date(a.date));
+  const debit = ccDebitDate(key);
+  return { key, list, total: list.reduce((s, t) => s + Number(t.amount), 0), debit, paid: startOfToday() >= debit };
+}
+function ccStatus() {
+  const cur = todayKey(), prev = ccCycle(addMonths(cur, -1)), now = ccCycle(cur);
+  const open = [prev, now].filter((c) => !c.paid);           // spese non ancora addebitate: occupano il plafond
+  const used = open.reduce((s, c) => s + c.total, 0), limit = Number(state.settings.cc_limit) || 0;
+  const next = open.find((c) => c.total > 0) || now;
+  return { used, limit, available: limit - used, ratio: limit ? used / limit : 0, next, days: Math.round((next.debit - startOfToday()) / 86400000) };
+}
+function ccCard(link) {
+  if (!ccOn()) return '';
+  const s = ccStatus();
+  const level = s.ratio >= 1 ? 'over' : s.ratio >= 0.8 ? 'warn' : '';
+  const when = s.days <= 0 ? 'oggi' : s.days === 1 ? 'domani' : `tra ${s.days} giorni`;
+  const nd = s.next.debit.toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
+  const open = link ? '<a href="#/carta" class="card cc-card cc-link">' : '<div class="card cc-card">';
+  return `${open}
+    <div class="cc-head"><div class="cc-ico"><i class="ti ti-credit-card" aria-hidden="true"></i></div><div class="cc-title"><b>Carta di credito</b><span>${esc(state.settings.cc_name)} · plafond ${fmt0(s.limit)}</span></div>${link ? '<i class="ti ti-chevron-right row-chev" aria-hidden="true"></i>' : ''}</div>
+    <div><div class="cc-bar-top"><span>Usato <b class="num">${fmt(s.used)}</b></span><span class="num">${Math.round(s.ratio * 100)}%</span></div><div class="progress cc-progress ${level}"><div style="width:${Math.min(100, Math.max(s.used > 0 ? 1.5 : 0, s.ratio * 100))}%"></div></div></div>
+    <div class="cc-tiles">
+      <div class="cc-tile"><span>Addebito del ${nd}</span><b class="num">${fmt(s.next.total)}</b><small>${when} · spese di ${monthLabel(s.next.key, { month: 'long' })}</small></div>
+      <div class="cc-tile"><span>Disponibile</span><b class="num ${s.available < 0 ? 'neg' : ''}">${fmt(s.available)}</b><small>su ${fmt0(s.limit)}</small></div>
+    </div>
+    ${level ? `<div class="cc-warn"><i class="ti ti-alert-triangle" aria-hidden="true"></i>${level === 'over' ? 'Hai superato il plafond' : "Hai usato più dell'80% del plafond"}</div>` : ''}
+  ${link ? '</a>' : '</div>'}`;
 }
 
 /* =========================================================
@@ -337,7 +378,7 @@ function render() {
   const r = route();
   $$('nav a').forEach((a) => a.classList.toggle('active', a.dataset.r === r));
   const view = $('#view'); if (!view) return;
-  const fn = { '': viewHome, movimenti: viewTx, risparmio: viewSavings, investimenti: viewInvest, impostazioni: viewSettings }[r] || viewHome;
+  const fn = { '': viewHome, carta: viewCard, movimenti: viewTx, risparmio: viewSavings, investimenti: viewInvest, impostazioni: viewSettings }[r] || viewHome;
   fn(view);
   $('#fab').classList.toggle('hidden', r === 'impostazioni');
 }
@@ -499,6 +540,7 @@ function viewHome(view) {
     <div class="card kpi"><div class="label"><i class="ti ti-pig-money"></i>Risparmio del mese</div><div class="value num ${m.net < 0 ? 'neg' : ''}">${fmt(m.net)}</div><div class="sub">Quota ${state.settings.savings_pct}%: ${fmt0(m.quota)}${m.extra > 0 ? ` · extra ${fmt0(m.extra)}` : ''}</div></div>
     <div class="card kpi"><div class="label"><i class="ti ti-chart-line"></i>Investimenti</div><div class="value num">${fmt0(pf.value)}</div><div class="sub ${pf.pl >= 0 ? 'pos' : 'neg'}">${pf.cost ? `${pct(pf.plPct)} · ${pf.pl >= 0 ? '+' : ''}${fmt0(pf.pl)}` : 'Aggiungi le tue posizioni'}</div></div>
   </div>
+  ${ccOn() ? `<div class="section">${ccCard(true)}</div>` : ''}
   <div class="grid two section">
     <div class="card"><h2>Uscite per categoria</h2>${catBreakdown(m.byCat)}</div>
     <div class="card"><h2>Ultimi 6 mesi</h2>${trendChart(state.month)}</div>
@@ -515,6 +557,31 @@ function viewHome(view) {
   bindMonth(view); bindTxRows(view);
   $$('[data-cat-filter]', view).forEach((b) => b.onclick = () => { state.filter = 'cat:' + b.dataset.catFilter; state.query = ''; location.hash = '#/movimenti'; });
   if ($('#rev', view)) $('#rev', view).onclick = () => { state.filter = 'review'; location.hash = '#/movimenti'; };
+}
+
+function viewCard(view) {
+  if (!ccOn()) {
+    view.innerHTML = `<a class="back" href="#/"><i class="ti ti-chevron-left"></i>Home</a>${header('Carta di credito', false)}<div class="card empty"><i class="ti ti-credit-card"></i>Imposta nome e plafond della carta in <a href="#/impostazioni" style="color:var(--accent)">Altro</a>.</div>`;
+    return;
+  }
+  const c = ccCycle(state.month);
+  const nd = c.debit.toLocaleDateString('it-IT', { day: 'numeric', month: 'long' });
+  const first = state.settings.start_month || todayKey();
+  const hist = Array.from({ length: 12 }, (_, i) => addMonths(todayKey(), -i)).filter((k) => k >= first).map(ccCycle);
+  view.innerHTML = `<a class="back" href="#/"><i class="ti ti-chevron-left"></i>Home</a>${header('Carta di credito')}
+  ${ccCard(false)}
+  <div class="grid two section">
+    <div class="card"><h2><span>Spese di ${monthLabel(state.month, { month: 'long' })}</span><span class="num" style="font-size:17px">${fmt(c.total)}</span></h2>
+      <p class="small muted" style="margin:-6px 0 8px">${c.paid ? 'Addebitate' : 'Da addebitare'} sul conto il ${nd}</p>
+      <div class="list">${c.list.length ? c.list.map(txRow).join('') : '<div class="empty"><i class="ti ti-credit-card"></i>Nessuna spesa con la carta in questo mese.</div>'}</div></div>
+    <div class="card"><h2>Addebiti sul conto</h2>
+      <div class="list">${hist.map((x) => `<button class="row" data-cyc="${x.key}" style="grid-template-columns:1fr auto">
+        <div><div class="t1"><span style="text-transform:capitalize">${monthLabel(x.key)}</span></div><div class="t2">${x.paid ? 'Addebitato' : 'Da addebitare'} il ${x.debit.toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: 'numeric' })} · ${x.list.length} ${x.list.length === 1 ? 'spesa' : 'spese'}</div></div>
+        <div class="amt num">${fmt(x.total)}</div></button>`).join('')}</div>
+      <p class="small muted" style="margin:10px 0 0">Le spese con la carta contano nel mese in cui le fai, quindi l'addebito sul conto del giorno ${state.settings.cc_debit_day} non viene contato una seconda volta.</p></div>
+  </div>`;
+  bindMonth(view); bindTxRows(view);
+  $$('[data-cyc]', view).forEach((b) => b.onclick = () => { state.month = b.dataset.cyc; render(); });
 }
 
 function viewTx(view) {
@@ -666,6 +733,16 @@ function viewSettings(view) {
       <div class="list">${state.recurring.map((r) => `<button class="row" data-rec="${r.id}"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'repeat'}"></i></div><div><div class="t1"><span>${esc(r.name)}</span>${r.active ? '' : '<span class="pill src">in pausa</span>'}</div><div class="t2">Ogni ${r.day_of_month} del mese · ${esc(cat(r.category_id)?.name || '')}</div></div><div class="amt num ${r.kind === 'income' ? 'pos' : ''}">${fmt(r.amount)}</div></button>`).join('') || '<div class="empty">Affitto, abbonamenti, bollette fisse…</div>'}</div>
     </div>
   </div>
+  <div class="card section">
+    <h2><span><i class="ti ti-credit-card"></i> Carta di credito</span></h2>
+    <p class="small muted" style="margin:-4px 0 12px">I pagamenti Apple Pay con questa carta vengono riconosciuti dal nome che ha in Wallet. Lascia vuoto il nome per nascondere la sezione.</p>
+    <div class="row2" style="grid-template-columns:2fr 1fr 1fr">
+      <label class="field"><span>Nome in Wallet</span><input type="text" id="ccn" value="${esc(s.cc_name || '')}" placeholder="XME Credit"></label>
+      <label class="field"><span>Plafond (€)</span><input type="number" id="ccl" value="${Number(s.cc_limit) || ''}" min="0" step="50"></label>
+      <label class="field"><span>Addebito il</span><input type="number" id="ccd" value="${s.cc_debit_day || 15}" min="1" max="31"></label>
+    </div>
+    <button class="btn primary" id="saveCC">Salva</button>
+  </div>
   <div class="card section" id="shortcut">
     <h2><span><i class="ti ti-device-mobile"></i> Apple Pay · Comandi Rapidi</span></h2>
     <p class="small muted" style="margin-top:-4px">Ogni pagamento con Apple Wallet viene registrato qui in automatico. Configura l'automazione così (dettagli nella guida):</p>
@@ -697,6 +774,10 @@ function viewSettings(view) {
     </div>
   </div>`;
   $('#saveS').onclick = () => safely(async () => { state.settings = await api.updateSettings({ savings_pct: parseNum($('#sp').value), savings_start: parseNum($('#ss').value), start_month: $('#sm').value || todayKey() }); toast('Salvato'); render(); });
+  $('#saveCC').onclick = () => safely(async () => {
+    state.settings = await api.updateSettings({ cc_name: $('#ccn').value.trim() || null, cc_limit: parseNum($('#ccl').value), cc_debit_day: Math.min(31, Math.max(1, parseInt($('#ccd').value) || 15)) });
+    toast('Salvato'); render();
+  });
   $('#addR').onclick = () => recurringSheet();
   $$('[data-rec]', view).forEach((b) => b.onclick = () => recurringSheet(state.recurring.find((r) => r.id === b.dataset.rec)));
   $('#addC').onclick = () => categorySheet();
@@ -749,6 +830,11 @@ function txSheet(t) {
   const edit = !!t;
   let kind = t?.kind || 'expense';
   let catId = t?.category_id || null;
+  const creditValue = t?.card && isCreditName(t.card) ? t.card : (state.settings.cc_name || '').trim();
+  const payOpts = [['', 'Conto']];
+  if (ccOn()) payOpts.push([creditValue, 'Carta di credito']);
+  if (t?.card && !isCreditName(t.card)) payOpts.push([t.card, t.card]);
+  const payNow = t?.card || '';
   const catGrid = () => catsOf(kind).map((c) => `<button type="button" data-c="${c.id}" class="${c.id === catId ? 'on' : ''}"><i class="ti ti-${c.icon}"></i>${esc(c.name)}</button>`).join('');
   sheet(`<form id="tf">
     <h3>${edit ? 'Modifica movimento' : 'Nuovo movimento'} ${closeBtn}</h3>
@@ -758,12 +844,12 @@ function txSheet(t) {
     <div class="cat-grid" id="cg"></div>
     <label class="field"><span>Descrizione</span><input type="text" id="desc" value="${esc(t?.description || '')}" placeholder="Esselunga, stipendio, bolletta luce…"></label>
     <div class="row2"><label class="field"><span>Data</span><input type="date" id="dt" value="${isoDate(t?.date || new Date())}"></label>
-    <label class="field"><span>Carta</span><input type="text" id="card" value="${esc(t?.card || '')}" placeholder="Opzionale"></label></div>
+    <label class="field" id="payWrap"><span>Pagato con</span><select id="pay">${payOpts.map(([v, l]) => `<option value="${esc(v)}" ${v === payNow ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label></div>
     <label class="check ${t?.description && t?.source === 'wallet' ? '' : 'hidden'}" id="rememberWrap"><input type="checkbox" id="remember" ${t?.needs_review ? 'checked' : ''}> Usa sempre questa categoria per "${esc(t?.description || '')}"</label>
     <div class="err" id="err"></div>
     <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div>
   </form>`, (w, close) => {
-    const drawKind = () => { $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind)); $('#cg', w).innerHTML = catGrid(); $$('[data-c]', w).forEach((b) => b.onclick = () => { catId = b.dataset.c; $('#cg', w).innerHTML = catGrid(); drawKind(); }); };
+    const drawKind = () => { $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind)); $('#payWrap', w).classList.toggle('hidden', kind === 'income'); $('#cg', w).innerHTML = catGrid(); $$('[data-c]', w).forEach((b) => b.onclick = () => { catId = b.dataset.c; $('#cg', w).innerHTML = catGrid(); drawKind(); }); };
     $$('[data-k]', w).forEach((b) => b.onclick = () => { if (kind !== b.dataset.k) { kind = b.dataset.k; catId = null; drawKind(); } });
     drawKind();
     if (!edit) setTimeout(() => $('#amt', w).focus(), 50);
@@ -773,7 +859,7 @@ function txSheet(t) {
       if (!catId) { $('#err', w).textContent = 'Scegli una categoria.'; return; }
       const d = $('#dt', w).value;
       const keepTime = t && isoDate(t.date) === d;
-      const row = { amount, kind, category_id: catId, description: $('#desc', w).value.trim() || null, card: $('#card', w).value.trim() || null, date: keepTime ? t.date : fromDateInput(d), needs_review: false };
+      const row = { amount, kind, category_id: catId, description: $('#desc', w).value.trim() || null, card: kind === 'income' ? (t?.card || null) : ($('#pay', w).value || null), date: keepTime ? t.date : fromDateInput(d), needs_review: false };
       if (edit) { Object.assign(t, await api.update('transactions', t.id, row)); }
       else state.transactions.unshift(await api.insert('transactions', { ...row, source: 'manual' }));
       if (edit && $('#remember', w).checked && t.description) {

@@ -16,6 +16,11 @@ create table if not exists public.settings (
   created_at     timestamptz not null default now()
 );
 
+-- carta di credito: nome in Wallet, plafond e giorno in cui il conto paga le spese del mese prima
+alter table public.settings add column if not exists cc_name text;
+alter table public.settings add column if not exists cc_limit numeric not null default 0;
+alter table public.settings add column if not exists cc_debit_day int not null default 15;
+
 -- ---------- Categorie ----------
 create table if not exists public.categories (
   id        uuid primary key default gen_random_uuid(),
