@@ -417,3 +417,16 @@ input[type=range], input[type=checkbox] { accent-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }
 }
+
+/* ---------- Riepiloghi della Home ---------- */
+.sum-stack { display: grid; gap: 12px; }
+.sum-val { font-size: 22px; font-weight: 650; letter-spacing: -.02em; white-space: nowrap; }
+.sum-legend { justify-content: flex-start; flex-wrap: wrap; gap: 4px 14px; }
+.sum-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.sum-split { display: flex; gap: 2px; background: transparent; box-shadow: none; }
+.sum-split > div { min-width: 4px; border-radius: 0; box-shadow: none; }
+@media (max-width: 359px) { .sum-val { font-size: 18px; } }
+@media (min-width: 900px) {
+  .sum-stack { gap: 14px; }
+  .sum-stack .cc-card { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(0, 1.45fr); }
+}

@@ -1,5 +1,5 @@
 // Service worker: rende l'app installabile, veloce da aprire e sempre aggiornata.
-const CACHE = 'soldi-v12';
+const CACHE = 'soldi-v13';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {

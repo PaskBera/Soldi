@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '12 · 7 dic 2026';
+const APP_VERSION = '13 · 7 dic 2026';
 
 /* =========================================================
    Utilità
@@ -254,7 +254,7 @@ function ccCard(link) {
   if (!ccOn()) return '';
   const s = ccStatus();
   const level = s.ratio >= 1 ? 'over' : s.ratio >= 0.8 ? 'warn' : '';
-  const when = s.days <= 0 ? 'oggi' : s.days === 1 ? 'domani' : `tra ${s.days} giorni`;
+  const when = inDays(s.days);
   const nd = s.next.debit.toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
   const open = link ? '<a href="#/carta" class="card cc-card cc-link">' : '<div class="card cc-card">';
   return `${open}
@@ -266,6 +266,71 @@ function ccCard(link) {
     </div>
     ${level ? `<div class="cc-warn"><i class="ti ti-alert-triangle" aria-hidden="true"></i>${level === 'over' ? 'Hai superato il plafond' : "Hai usato più dell'80% del plafond"}</div>` : ''}
   ${link ? '</a>' : '</div>'}`;
+}
+const inDays = (n) => n <= 0 ? 'oggi' : n === 1 ? 'domani' : `tra ${n} giorni`;
+
+/* ---------- Riepiloghi della Home ----------
+   Stesso schema della carta di credito: intestazione, barra, due riquadri. */
+const barBlock = (left, right, ratio, lvl = '') => `<div><div class="cc-bar-top"><span>${left}</span><span class="num">${right}</span></div>
+  <div class="progress cc-progress ${lvl}"><div style="width:${Math.min(100, Math.max(ratio > 0 ? 1.5 : 0, ratio * 100))}%"></div></div></div>`;
+function sumCard({ id, href, icon, title, sub, value, valueCls = '', bar, tiles }) {
+  return `<a href="${href}" class="card cc-card cc-link sum-card" id="${id}">
+    <div class="cc-head"><div class="cc-ico"><i class="ti ti-${icon}" aria-hidden="true"></i></div><div class="cc-title"><b>${title}</b><span>${sub}</span></div><b class="sum-val num ${valueCls}">${value}</b><i class="ti ti-chevron-right row-chev" aria-hidden="true"></i></div>
+    ${bar}
+    <div class="cc-tiles">${tiles.map((t) => `<div class="cc-tile"><span>${t.label}</span><b class="num ${t.cls || ''}">${t.value}</b>${t.small ? `<small>${t.small}</small>` : ''}</div>`).join('')}</div>
+  </a>`;
+}
+const saTotal = () => round2(state.savings_accounts.reduce((s, a) => s + saBalance(a.id), 0));
+const saMovedIn = (key) => round2(state.savings_moves.filter((x) => (x.kind === 'deposit' || x.kind === 'withdraw') && monthKey(x.date) === key).reduce((t, x) => t + Number(x.amount), 0));
+
+// Conto: il fondo risparmi meno i conti risparmio è ciò che resta sul conto corrente (già al netto delle spese carta);
+// in banca però ci sono ancora i soldi delle spese carta non addebitate.
+function contoCard(m, sh) {
+  const resto = round2(sh.total - saTotal());
+  const cc = ccOn() ? ccStatus() : null;
+  const banca = round2(resto + (cc ? cc.used : 0));
+  const mese = monthLabel(state.month, { month: 'long' });
+  const r = m.income ? m.expense / m.income : m.expense ? 1 : 0;
+  const tiles = cc ? [
+    { label: `Addebito carta ${cc.next.debit.toLocaleDateString('it-IT', { day: 'numeric', month: 'short' })}`, value: fmt(cc.next.total), small: inDays(cc.days) },
+    { label: 'Al netto della carta', value: fmt(resto), cls: resto < 0 ? 'neg' : '', small: cc.used > cc.next.total ? 'dopo gli addebiti in arrivo' : "dopo l'addebito" },
+  ] : [
+    { label: `Entrate di ${mese}`, value: fmt(m.income) },
+    { label: 'Spostati sui risparmi', value: fmt(saMovedIn(state.month)) },
+  ];
+  return sumCard({ id: 'sumConto', href: '#/movimenti', icon: 'building-bank', title: 'Conto corrente', sub: 'Saldo stimato dai movimenti', value: fmt(banca), valueCls: banca < 0 ? 'neg' : '',
+    bar: barBlock(`Uscite <b class="num">${fmt(m.expense)}</b>`, m.income ? `${Math.round(r * 100)}% delle entrate` : 'nessuna entrata', r, r >= 1 ? 'over' : r >= 0.8 ? 'warn' : ''), tiles });
+}
+
+function risparmioCard(m, sh) {
+  const accts = [...state.savings_accounts].sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0));
+  const totSA = saTotal(), moved = saMovedIn(state.month);
+  const goal = [...state.goals].sort((a, b) => a.sort - b.sort)[0];
+  const r = m.quota > 0 ? moved / m.quota : 0;
+  return sumCard({ id: 'sumRisp', href: '#/risparmio', icon: 'pig-money', title: 'Risparmio', sub: 'Fondo risparmi', value: fmt(sh.total), valueCls: sh.total < 0 ? 'neg' : '',
+    bar: barBlock(`Quota spostata <b class="num">${fmt(moved)}</b>`, m.quota > 0 ? `di ${fmt(m.quota)}` : 'nessuna entrata', r),
+    tiles: [
+      { label: 'Sui conti risparmio', value: fmt(totSA), small: esc(accts.map((a) => a.name).join(', ')) || 'Aggiungili in Risparmio' },
+      goal ? { label: esc(goal.name), value: `${Math.round(Math.min(1, Math.max(0, sh.total / goal.target)) * 100)}%`, small: `${fmt0(Math.min(sh.total, goal.target))} di ${fmt0(goal.target)}` }
+           : { label: 'Sul conto corrente', value: fmt(sh.total - totSA), small: 'il resto del fondo' },
+    ] });
+}
+
+const INV_KINDS = { stock: ['Azioni', 'var(--c1)'], etf: ['ETF', 'var(--c2)'], crypto: ['Crypto', 'var(--c3)'] };
+function investCard(pf) {
+  const n = state.holdings.length;
+  const last = state.holdings.map((h) => h.price_updated_at).filter(Boolean).sort().pop();
+  const lastTxt = !last ? '' : isoDate(last) === isoDate(new Date()) ? ` · prezzi&nbsp;delle&nbsp;${new Date(last).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}` : ` · prezzi&nbsp;del&nbsp;${new Date(last).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' }).replace(' ', '&nbsp;')}`;
+  const parts = Object.entries(INV_KINDS).map(([k, [label, color]]) => ({ label, color, v: pf.byKind[k] || 0 })).filter((p) => p.v > 0);
+  const tot = parts.reduce((s, p) => s + p.v, 0);
+  const bar = tot ? `<div><div class="cc-bar-top sum-legend">${parts.map((p) => `<span><i style="background:${p.color}"></i>${p.label} <b class="num">${Math.round(p.v / tot * 100)}%</b></span>`).join('')}</div>
+    <div class="progress sum-split" role="img" aria-label="${parts.map((p) => `${p.label} ${Math.round(p.v / tot * 100)}%`).join(', ')}">${parts.map((p) => `<div style="flex:${p.v} 1 0;background:${p.color}" title="${p.label}: ${fmt(p.v)}"></div>`).join('')}</div></div>`
+    : barBlock('Nessuna posizione', '', 0);
+  return sumCard({ id: 'sumInv', href: '#/investimenti', icon: 'chart-line', title: 'Investimenti', sub: n ? `${n} ${n === 1 ? 'posizione' : 'posizioni'}${lastTxt}` : 'Aggiungi le tue posizioni', value: fmt(pf.value), bar,
+    tiles: [
+      { label: 'Investito', value: fmt(pf.cost) },
+      { label: 'Guadagno / perdita', value: `${pf.pl >= 0 ? '+' : ''}${fmt(pf.pl)}`, cls: pf.pl >= 0 ? 'pos' : 'neg', small: pf.cost ? pct(pf.plPct) : '' },
+    ] });
 }
 
 /* ---------- Conti risparmio ----------
@@ -543,7 +608,6 @@ function viewHome(view) {
   const review = state.transactions.filter((t) => t.needs_review).length;
   const inc = catsOf('income').map((c) => m.incByCat[c.id] ? `${c.name} ${fmt0(m.incByCat[c.id])}` : '').filter(Boolean).join(' · ') || 'Nessuna entrata';
   const sh = savingsHistory();
-  const goal = [...state.goals].sort((a, b) => a.sort - b.sort)[0];
   const recent = [...m.list].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 6);
   const diff = prev.expense ? (m.expense - prev.expense) / prev.expense * 100 : 0;
 
@@ -553,23 +617,22 @@ function viewHome(view) {
     <div class="card kpi"><div class="label"><i class="ti ti-arrow-down-left"></i>Entrate</div><div class="value num pos">${fmt(m.income)}</div><div class="sub">${esc(inc)}</div></div>
     <div class="card kpi"><div class="label"><i class="ti ti-arrow-up-right"></i>Uscite</div><div class="value num">${fmt(m.expense)}</div><div class="sub">${prev.expense ? `${pct(diff)} sul mese scorso` : m.income ? `${Math.round(m.expense / m.income * 100)}% delle entrate` : '—'}</div></div>
     <div class="card kpi"><div class="label"><i class="ti ti-pig-money"></i>Risparmio del mese</div><div class="value num ${m.net < 0 ? 'neg' : ''}">${fmt(m.net)}</div><div class="sub">Quota ${state.settings.savings_pct}%: ${fmt0(m.quota)}${m.extra > 0 ? ` · extra ${fmt0(m.extra)}` : ''}</div></div>
-    <div class="card kpi"><div class="label"><i class="ti ti-chart-line"></i>Investimenti</div><div class="value num">${fmt0(pf.value)}</div><div class="sub ${pf.pl >= 0 ? 'pos' : 'neg'}">${pf.cost ? `${pct(pf.plPct)} · ${pf.pl >= 0 ? '+' : ''}${fmt0(pf.pl)}` : 'Aggiungi le tue posizioni'}</div></div>
+    <div class="card kpi"><div class="label"><i class="ti ti-wallet"></i>Patrimonio</div><div class="value num ${sh.total + pf.value < 0 ? 'neg' : ''}">${fmt(sh.total + pf.value)}</div><div class="sub">Fondo risparmi + investimenti</div></div>
   </div>
-  ${ccOn() ? `<div class="section">${ccCard(true)}</div>` : ''}
+  <div class="section sum-stack">
+    ${contoCard(m, sh)}
+    ${ccCard(true)}
+    ${risparmioCard(m, sh)}
+    ${investCard(pf)}
+  </div>
   <div class="grid two section">
     <div class="card"><h2>Uscite per categoria</h2>${catBreakdown(m.byCat)}</div>
     <div class="card"><h2>Ultimi 6 mesi</h2>${trendChart(state.month)}</div>
   </div>
-  <div class="grid two section">
-    <div class="card"><h2>Movimenti recenti <a class="link" href="#/movimenti">Vedi tutti</a></h2>
-      <div class="list">${recent.length ? recent.map(txRow).join('') : '<div class="empty"><i class="ti ti-receipt"></i>Nessun movimento. Tocca + per aggiungerne uno.</div>'}</div></div>
-    <div class="card"><h2>Risparmi <a class="link" href="#/risparmio">Dettagli</a></h2>
-      <div class="kpi"><div class="label">Fondo risparmi totale</div><div class="value num">${fmt(sh.total)}</div></div>
-      ${goal ? `<div style="margin-top:14px"><div class="name small" style="display:flex;justify-content:space-between;margin-bottom:6px"><span>${esc(goal.name)}</span><span class="muted num">${fmt0(Math.min(sh.total, goal.target))} / ${fmt0(goal.target)}</span></div><div class="progress"><div style="width:${Math.min(100, Math.max(0, sh.total / goal.target * 100))}%"></div></div></div>` : '<p class="muted small">Crea un obiettivo nella sezione Risparmio.</p>'}
-      ${m.income ? `<p class="small muted" style="margin:14px 0 0">Questo mese metti da parte subito <b class="num" style="color:var(--text)">${fmt(m.quota)}</b> (${state.settings.savings_pct}% delle entrate).</p>` : ''}
-    </div>
-  </div>`;
+  <div class="card section"><h2>Movimenti recenti <a class="link" href="#/movimenti" id="allTx">Vedi tutti</a></h2>
+    <div class="list">${recent.length ? recent.map(txRow).join('') : '<div class="empty"><i class="ti ti-receipt"></i>Nessun movimento. Tocca + per aggiungerne uno.</div>'}</div></div>`;
   bindMonth(view); bindTxRows(view);
+  [$('#sumConto', view), $('#allTx', view)].forEach((a) => a && (a.onclick = () => { state.filter = 'all'; state.query = ''; }));
   $$('[data-cat-filter]', view).forEach((b) => b.onclick = () => { state.filter = 'cat:' + b.dataset.catFilter; state.query = ''; location.hash = '#/movimenti'; });
   if ($('#rev', view)) $('#rev', view).onclick = () => { state.filter = 'review'; location.hash = '#/movimenti'; };
 }
@@ -639,7 +702,7 @@ function viewSavings(view) {
   const goals = [...state.goals].sort((a, b) => a.sort - b.sort).map((g) => { const have = Math.max(0, Math.min(left, g.target)); left -= have; return { ...g, have }; });
   const usedQuota = m.extra < 0 ? Math.min(-m.extra, m.quota) : 0;
   const accts = [...state.savings_accounts].sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0));
-  const moved = round2(state.savings_moves.filter((x) => (x.kind === 'deposit' || x.kind === 'withdraw') && monthKey(x.date) === state.month).reduce((t, x) => t + Number(x.amount), 0));
+  const moved = saMovedIn(state.month);
   const quotaOk = m.quota > 0 && moved >= m.quota - 0.005;
   const totSA = round2(accts.reduce((t, a) => t + saBalance(a.id), 0));
   view.innerHTML = `${header('Risparmio')}
