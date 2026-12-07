@@ -258,6 +258,22 @@ main { padding: calc(var(--safe-t) + 14px) 16px calc(var(--safe-b) + 112px); max
 }
 .back { display: inline-flex; align-items: center; gap: 2px; color: var(--accent); text-decoration: none; font-size: 15px; font-weight: 500; margin: 0 0 4px -4px; }
 
+/* ---------- Conti risparmio ---------- */
+.sa { padding: 2px 0 10px; }
+.sa + .sa { border-top: 0.5px solid var(--border); padding-top: 14px; }
+.sa-bal { font-size: 22px; font-weight: 650; letter-spacing: -.02em; white-space: nowrap; }
+@media (max-width: 359px) { .sa-bal { font-size: 18px; } }
+.sa-name { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.sa-name b { min-width: 0; overflow-wrap: break-word; }
+.sa-edit { flex: none; width: 30px; height: 30px; margin: -7px 0; font-size: 16px; color: var(--text-3); }
+.sa-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; max-width: 440px; margin: 12px 0 6px; }
+.sa-actions .btn { padding: 0 8px; min-width: 0; }
+.sa-foot { display: flex; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); border-top: 0.5px solid var(--border); padding-top: 12px; margin-top: 4px; }
+.sa-foot b { color: var(--text); font-weight: 600; }
+.sa-quota { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text-2); padding: 8px 12px; margin: 0 0 6px; border-radius: 12px; background: rgba(0,0,0,.22); }
+.sa-quota.ok { color: var(--pos); background: rgba(91,217,143,.10); }
+.sa-quota b { color: var(--text); font-weight: 600; }
+
 /* ---------- Grafico ---------- */
 .chart { position: relative; }
 .chart svg { width: 100%; height: 180px; display: block; overflow: visible; }

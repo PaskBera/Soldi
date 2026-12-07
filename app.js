@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '10 · 6 dic 2026';
+const APP_VERSION = '11 · 7 dic 2026';
 
 /* =========================================================
    Utilità
@@ -49,7 +49,7 @@ function getConfig() {
   return url && key ? { url: url.replace(/\/$/, ''), key } : null;
 }
 
-const TABLES = ['categories', 'recurring', 'transactions', 'category_rules', 'holdings', 'goals'];
+const TABLES = ['categories', 'recurring', 'transactions', 'category_rules', 'holdings', 'goals', 'savings_accounts', 'savings_moves'];
 
 async function makeSupabase(cfg) {
   const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
@@ -90,6 +90,7 @@ function makeDemo() {
   const KEY = 'soldi-demo-data';
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
   let db = load() || seedDemo();
+  db.savings_accounts ||= []; db.savings_moves ||= [];
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch {} };
   save();
   return {
@@ -156,6 +157,11 @@ function seedDemo() {
       { id: uid(), name: 'Bitcoin', symbol: 'BTC-EUR', kind: 'crypto', quantity: 0.035, avg_cost: 52000, last_price: 81500, price_updated_at: now.toISOString() },
       { id: uid(), name: 'Ethereum', symbol: 'ETH-EUR', kind: 'crypto', quantity: 0.9, avg_cost: 2900, last_price: 2650, price_updated_at: now.toISOString() },
     ],
+    savings_accounts: [{ id: 'sa-demo', name: 'Conto deposito', rate: 3, icon: 'building-bank', sort: 1 }],
+    savings_moves: [
+      { id: uid(), account_id: 'sa-demo', date: new Date(now.getFullYear(), now.getMonth() - 2, 3, 9).toISOString(), amount: 1500, kind: 'deposit', note: 'Primo versamento' },
+      { id: uid(), account_id: 'sa-demo', date: new Date(now.getFullYear(), now.getMonth(), 1, 9).toISOString(), amount: 380, kind: 'deposit', note: '20% dello stipendio' },
+    ],
     goals: [{ id: uid(), name: 'Fondo emergenza', target: 6000, sort: 1 }, { id: uid(), name: 'Viaggio in Giappone', target: 4000, sort: 2 }],
   };
 }
@@ -164,7 +170,7 @@ function seedDemo() {
    Stato e calcoli
    ========================================================= */
 let api = null;
-const state = { settings: {}, categories: [], recurring: [], transactions: [], category_rules: [], holdings: [], goals: [], month: todayKey(), filter: 'all', query: '' };
+const state = { settings: {}, categories: [], recurring: [], transactions: [], category_rules: [], holdings: [], goals: [], savings_accounts: [], savings_moves: [], month: todayKey(), filter: 'all', query: '' };
 
 const cat = (id) => state.categories.find((c) => c.id === id);
 const catsOf = (kind) => state.categories.filter((c) => c.kind === kind).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name));
@@ -259,6 +265,13 @@ function ccCard(link) {
     ${level ? `<div class="cc-warn"><i class="ti ti-alert-triangle" aria-hidden="true"></i>${level === 'over' ? 'Hai superato il plafond' : "Hai usato più dell'80% del plafond"}</div>` : ''}
   ${link ? '</a>' : '</div>'}`;
 }
+
+/* ---------- Conti risparmio ----------
+   Versamenti e prelievi sono spostamenti tra i tuoi conti: non sono entrate né uscite.
+   Gli interessi invece sono un'entrata vera e vengono registrati anche tra i movimenti. */
+const SA_KIND = { deposit: ['Versamento', 'arrow-down-left'], withdraw: ['Prelievo', 'arrow-up-right'], interest: ['Interessi', 'percentage'], adjust: ['Saldo', 'adjustments'] };
+const saMoves = (id) => state.savings_moves.filter((x) => x.account_id === id).sort((a, b) => new Date(b.date) - new Date(a.date));
+const saBalance = (id) => round2(state.savings_moves.filter((x) => x.account_id === id).reduce((s, x) => s + Number(x.amount), 0));
 
 /* =========================================================
    Avvio
@@ -623,12 +636,17 @@ function viewSavings(view) {
   let left = sh.total;
   const goals = [...state.goals].sort((a, b) => a.sort - b.sort).map((g) => { const have = Math.max(0, Math.min(left, g.target)); left -= have; return { ...g, have }; });
   const usedQuota = m.extra < 0 ? Math.min(-m.extra, m.quota) : 0;
+  const accts = [...state.savings_accounts].sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0));
+  const moved = round2(state.savings_moves.filter((x) => (x.kind === 'deposit' || x.kind === 'withdraw') && monthKey(x.date) === state.month).reduce((t, x) => t + Number(x.amount), 0));
+  const quotaOk = m.quota > 0 && moved >= m.quota - 0.005;
+  const totSA = round2(accts.reduce((t, a) => t + saBalance(a.id), 0));
   view.innerHTML = `${header('Risparmio')}
   <div class="grid two">
     <div class="card">
       <h2>Questo mese</h2>
       <div class="bar-row" style="grid-template-columns:1fr auto"><span>Entrate</span><span class="num pos">${fmt(m.income)}</span></div>
       <div class="bar-row" style="grid-template-columns:1fr auto"><span>Quota fissa (${p}%)<br><span class="small muted">da spostare subito sul conto risparmio</span></span><span class="num"><b>${fmt(m.quota)}</b></span></div>
+      ${accts.length ? `<div class="sa-quota ${quotaOk ? 'ok' : ''}"><i class="ti ti-${quotaOk ? 'circle-check' : 'clock'}" aria-hidden="true"></i><span>Spostati sui conti risparmio: <b class="num">${fmt(moved)}</b>${m.quota > 0 ? ` di ${fmt(m.quota)}` : ''}</span></div>` : ''}
       <div class="bar-row" style="grid-template-columns:1fr auto"><span>Uscite</span><span class="num">−${fmt(m.expense)}</span></div>
       <div class="bar-row" style="grid-template-columns:1fr auto"><span>Avanzo extra<br><span class="small muted">quello che resta dopo spese e quota</span></span><span class="num ${m.extra >= 0 ? 'pos' : 'neg'}">${fmt(m.extra)}</span></div>
       <div style="border-top:0.5px solid var(--border);margin:8px 0"></div>
@@ -647,6 +665,26 @@ function viewSavings(view) {
     </div>
   </div>
   <div class="card section">
+    <h2>Conti risparmio <button class="link" id="addSA">+ Aggiungi conto</button></h2>
+    ${accts.length ? accts.map((a) => {
+      const bal = saBalance(a.id), mo = bal * Number(a.rate) / 100 / 12, moves = saMoves(a.id).slice(0, 4);
+      return `<div class="sa">
+        <div class="cc-head"><div class="cc-ico"><i class="ti ti-${esc(a.icon || 'building-bank')}" aria-hidden="true"></i></div>
+          <div class="cc-title"><div class="sa-name"><b>${esc(a.name)}</b><button class="icon-btn sa-edit" data-sa-edit="${a.id}" aria-label="Impostazioni del conto"><i class="ti ti-settings"></i></button></div><span>${Number(a.rate).toLocaleString('it-IT')}% annuo${mo > 0 ? ` · circa ${fmt(mo)} lordi al mese (${fmt(mo * 0.74)} netti)` : ''}</span></div>
+          <div class="sa-bal num">${fmt(bal)}</div></div>
+        <div class="sa-actions">
+          <button class="btn sm" data-sa="${a.id}" data-sa-kind="deposit"><i class="ti ti-arrow-down-left"></i>Versa</button>
+          <button class="btn sm" data-sa="${a.id}" data-sa-kind="withdraw"><i class="ti ti-arrow-up-right"></i>Preleva</button>
+          <button class="btn sm" data-sa="${a.id}" data-sa-kind="interest"><i class="ti ti-percentage"></i>Interessi</button>
+        </div>
+        ${moves.length ? `<div class="list">${moves.map((x) => `<button class="row" data-mv="${x.id}" style="grid-template-columns:34px 1fr auto">
+          <div class="ico" style="width:34px;height:34px;font-size:16px"><i class="ti ti-${SA_KIND[x.kind][1]}"></i></div>
+          <div style="min-width:0"><div class="t1"><span>${esc(x.note || SA_KIND[x.kind][0])}</span></div><div class="t2">${SA_KIND[x.kind][0]} · ${new Date(x.date).toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: 'numeric' })}</div></div>
+          <div class="amt num ${Number(x.amount) >= 0 ? 'pos' : ''}">${Number(x.amount) >= 0 ? '+' : '−'}${fmt(Math.abs(x.amount))}</div></button>`).join('')}</div>` : ''}
+      </div>`; }).join('') : '<div class="empty"><i class="ti ti-building-bank"></i>Aggiungi il conto dove tieni i risparmi, per esempio Trade Republic.</div>'}
+    ${accts.length ? `<div class="sa-foot"><span>Sui conti risparmio <b class="num">${fmt(totSA)}</b></span><span>Su conto corrente e altro <b class="num">${fmt(sh.total - totSA)}</b></span></div>` : ''}
+  </div>
+  <div class="card section">
     <h2>Storico mensile</h2>
     <div class="hist-table" style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px;min-width:460px">
       <thead><tr class="muted small" style="text-align:right"><th style="text-align:left;font-weight:500;padding:6px 0">Mese</th><th style="font-weight:500">Entrate</th><th style="font-weight:500">Uscite</th><th style="font-weight:500">Quota</th><th style="font-weight:500">Extra</th><th style="font-weight:500">Risparmio</th></tr></thead>
@@ -661,6 +699,10 @@ function viewSavings(view) {
   const r = $('#pct'); r.oninput = () => { $('#pv').textContent = r.value + '%'; };
   r.onchange = () => safely(async () => { state.settings = await api.updateSettings({ savings_pct: Number(r.value) }); render(); });
   $('#addGoal').onclick = () => goalSheet();
+  $('#addSA', view).onclick = () => saAccountSheet();
+  $$('[data-sa]', view).forEach((b) => b.onclick = () => saMoveSheet(state.savings_accounts.find((a) => a.id === b.dataset.sa), b.dataset.saKind));
+  $$('[data-sa-edit]', view).forEach((b) => b.onclick = () => saAccountSheet(state.savings_accounts.find((a) => a.id === b.dataset.saEdit)));
+  $$('[data-mv]', view).forEach((b) => b.onclick = () => { const mv = state.savings_moves.find((x) => x.id === b.dataset.mv); saMoveSheet(state.savings_accounts.find((a) => a.id === mv.account_id), mv.kind, mv); });
   $$('[data-goal]', view).forEach((b) => b.onclick = () => goalSheet(state.goals.find((g) => g.id === b.dataset.goal)));
 }
 
@@ -921,6 +963,76 @@ function holdingSheet(h) {
       if (saved.symbol && !p) { saved.price_updated_at = null; refreshPrices(true); }
     }); };
     if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare questa posizione?')) safely(async () => { await api.remove('holdings', h.id); state.holdings = state.holdings.filter((x) => x.id !== h.id); close(); render(); }); };
+  });
+}
+
+function saAccountSheet(a) {
+  const edit = !!a;
+  sheet(`<form id="saf"><h3>${edit ? 'Modifica conto' : 'Nuovo conto risparmio'} ${closeBtn}</h3>
+    <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(a?.name || '')}" placeholder="Trade Republic, Salvadanaio…" required></label>
+    <div class="row2"><label class="field"><span>Tasso annuo lordo (%)</span><input type="text" inputmode="decimal" id="r" value="${a ? String(a.rate).replace('.', ',') : ''}" placeholder="2,5"></label>
+    ${edit ? '' : '<label class="field"><span>Saldo di oggi (€)</span><input type="text" inputmode="decimal" id="b" placeholder="0,00"></label>'}</div>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    $('#saf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const row = { name: $('#n', w).value.trim(), rate: parseNum($('#r', w).value) };
+      if (!row.name) return toast('Scrivi un nome per il conto');
+      if (edit) Object.assign(a, await api.update('savings_accounts', a.id, row));
+      else {
+        const acc = await api.insert('savings_accounts', { ...row, sort: state.savings_accounts.length + 1 });
+        state.savings_accounts.push(acc);
+        const b = parseNum($('#b', w).value);
+        if (b) state.savings_moves.push(await api.insert('savings_moves', { account_id: acc.id, amount: b, kind: 'adjust', note: 'Saldo iniziale', date: new Date().toISOString() }));
+      }
+      close(); render();
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm(`Eliminare "${a.name}" con il suo storico? Le entrate degli interessi restano tra i movimenti.`)) safely(async () => {
+      await api.remove('savings_accounts', a.id);
+      state.savings_accounts = state.savings_accounts.filter((x) => x.id !== a.id);
+      state.savings_moves = state.savings_moves.filter((x) => x.account_id !== a.id);
+      close(); render();
+    }); };
+  });
+}
+
+function saMoveSheet(a, kind, mv) {
+  const edit = !!mv; kind = mv?.kind || kind;
+  const titles = { deposit: 'Versamento', withdraw: 'Prelievo', interest: 'Interessi ricevuti', adjust: 'Saldo' };
+  const hints = {
+    deposit: 'Soldi spostati dal conto corrente: non è una spesa.',
+    withdraw: "Soldi riportati sul conto corrente: non è un'entrata.",
+    interest: 'Vengono aggiunti anche alle entrate del mese, in Altre entrate.',
+    adjust: 'Serve ad allineare il saldo a quello reale.',
+  };
+  const shown = mv ? String(kind === 'adjust' ? mv.amount : Math.abs(mv.amount)).replace('.', ',') : '';
+  sheet(`<form id="smf"><h3>${titles[kind]} · ${esc(a.name)} ${closeBtn}</h3>
+    <input type="text" class="amount-input num" id="amt" inputmode="decimal" placeholder="0,00" value="${shown}" aria-label="Importo">
+    <p class="small muted" style="margin:8px 0 12px;text-align:center">${hints[kind]}</p>
+    <div class="row2"><label class="field"><span>Data</span><input type="date" id="dt" value="${isoDate(mv?.date || new Date())}"></label>
+    <label class="field"><span>Nota</span><input type="text" id="nt" value="${esc(mv?.note || '')}" placeholder="Opzionale"></label></div>
+    <div class="err" id="err"></div>
+    <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
+    if (!edit) setTimeout(() => $('#amt', w).focus(), 50);
+    $('#smf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
+      const v = parseNum($('#amt', w).value);
+      if (kind !== 'adjust' && !(v > 0)) { $('#err', w).textContent = 'Inserisci un importo maggiore di zero.'; return; }
+      const d = $('#dt', w).value, keep = mv && isoDate(mv.date) === d;
+      const row = { account_id: a.id, kind, note: $('#nt', w).value.trim() || null, date: keep ? mv.date : fromDateInput(d),
+        amount: kind === 'withdraw' ? -Math.abs(v) : kind === 'adjust' ? v : Math.abs(v) };
+      if (kind === 'interest') {
+        const catId = state.categories.find((c) => c.kind === 'income' && c.name === 'Altre entrate')?.id || null;
+        const txRow = { amount: Math.abs(v), kind: 'income', category_id: catId, description: `Interessi ${a.name}`, date: row.date, needs_review: false };
+        const linked = mv?.transaction_id && state.transactions.find((t) => t.id === mv.transaction_id);
+        if (linked) Object.assign(linked, await api.update('transactions', linked.id, txRow));
+        else { const t = await api.insert('transactions', { ...txRow, source: 'manual' }); state.transactions.unshift(t); row.transaction_id = t.id; }
+      }
+      if (edit) Object.assign(mv, await api.update('savings_moves', mv.id, row)); else state.savings_moves.push(await api.insert('savings_moves', row));
+      close(); render(); toast('Salvato');
+    }); };
+    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare questo movimento?')) safely(async () => {
+      if (mv.transaction_id) { await api.remove('transactions', mv.transaction_id); state.transactions = state.transactions.filter((t) => t.id !== mv.transaction_id); }
+      await api.remove('savings_moves', mv.id); state.savings_moves = state.savings_moves.filter((x) => x.id !== mv.id);
+      close(); render();
+    }); };
   });
 }
 

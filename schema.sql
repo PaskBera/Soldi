@@ -101,11 +101,35 @@ create table if not exists public.goals (
   sort      int not null default 0
 );
 
+-- ---------- Conti risparmio (Trade Republic, salvadanaio...) ----------
+-- Versamenti e prelievi sono spostamenti tra i propri conti; gli interessi sono anche un'entrata.
+create table if not exists public.savings_accounts (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null references auth.users(id) on delete cascade default auth.uid(),
+  name        text not null,
+  rate        numeric not null default 0,
+  icon        text not null default 'building-bank',
+  sort        int not null default 0,
+  created_at  timestamptz not null default now()
+);
+create table if not exists public.savings_moves (
+  id              uuid primary key default gen_random_uuid(),
+  user_id         uuid not null references auth.users(id) on delete cascade default auth.uid(),
+  account_id      uuid not null references public.savings_accounts(id) on delete cascade,
+  date            timestamptz not null default now(),
+  amount          numeric not null,
+  kind            text not null check (kind in ('deposit','withdraw','interest','adjust')),
+  note            text,
+  transaction_id  uuid references public.transactions(id) on delete set null,
+  created_at      timestamptz not null default now()
+);
+create index if not exists savings_moves_account on public.savings_moves (account_id, date desc);
+
 -- ---------- Sicurezza: ognuno vede solo i propri dati ----------
 do $$
 declare t text;
 begin
-  foreach t in array array['settings','categories','recurring','transactions','category_rules','holdings','goals'] loop
+  foreach t in array array['settings','categories','recurring','transactions','category_rules','holdings','goals','savings_accounts','savings_moves'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('drop policy if exists "own rows" on public.%I', t);
     execute format('create policy "own rows" on public.%I for all to authenticated
@@ -117,7 +141,7 @@ end $$;
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete on
   public.settings, public.categories, public.recurring, public.transactions,
-  public.category_rules, public.holdings, public.goals
+  public.category_rules, public.holdings, public.goals, public.savings_accounts, public.savings_moves
 to authenticated;
 
 -- ---------- Primo avvio: impostazioni + categorie di base ----------
