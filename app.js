@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '11 · 7 dic 2026';
+const APP_VERSION = '12 · 7 dic 2026';
 
 /* =========================================================
    Utilità
@@ -195,8 +195,10 @@ function savingsHistory() {
   const start = state.settings.start_month || todayKey();
   const months = [];
   for (let k = start; k <= todayKey(); k = addMonths(k, 1)) months.push({ key: k, ...monthStats(k) });
-  const total = (Number(state.settings.savings_start) || 0) + months.reduce((s, m) => s + m.net, 0);
-  return { months, total };
+  // I saldi dei conti risparmio inseriti come "Saldo" (soldi che l'app non conosceva, es. Postepay) si aggiungono al fondo
+  const adj = round2(state.savings_moves.filter((x) => x.kind === 'adjust').reduce((s, x) => s + Number(x.amount), 0));
+  const total = (Number(state.settings.savings_start) || 0) + months.reduce((s, m) => s + m.net, 0) + adj;
+  return { months, total, adj };
 }
 
 function portfolio() {
@@ -656,7 +658,7 @@ function viewSavings(view) {
     </div>
     <div class="card">
       <h2>Fondo risparmi <span class="num" style="font-size:20px">${fmt(sh.total)}</span></h2>
-      <p class="small muted" style="margin:-6px 0 12px">Saldo iniziale ${fmt0(state.settings.savings_start)} + risparmi da ${monthLabel(state.settings.start_month || todayKey())}</p>
+      <p class="small muted" style="margin:-6px 0 12px">Saldo iniziale ${fmt0(state.settings.savings_start)}${sh.adj ? ` + saldi aggiunti dei conti ${fmt0(sh.adj)}` : ''} + risparmi da ${monthLabel(state.settings.start_month || todayKey())}</p>
       ${goals.map((g) => `<button class="row" data-goal="${g.id}" style="grid-template-columns:1fr auto">
         <div><div class="t1"><span>${esc(g.name)}</span></div><div class="progress" style="margin-top:6px"><div style="width:${g.have / g.target * 100}%"></div></div><div class="t2 num">${fmt0(g.have)} di ${fmt0(g.target)}</div></div>
         <div class="amt num muted">${Math.round(g.have / g.target * 100)}%</div></button>`).join('') || '<div class="empty"><i class="ti ti-target"></i>Nessun obiettivo</div>'}
@@ -670,7 +672,7 @@ function viewSavings(view) {
       const bal = saBalance(a.id), mo = bal * Number(a.rate) / 100 / 12, moves = saMoves(a.id).slice(0, 4);
       return `<div class="sa">
         <div class="cc-head"><div class="cc-ico"><i class="ti ti-${esc(a.icon || 'building-bank')}" aria-hidden="true"></i></div>
-          <div class="cc-title"><div class="sa-name"><b>${esc(a.name)}</b><button class="icon-btn sa-edit" data-sa-edit="${a.id}" aria-label="Impostazioni del conto"><i class="ti ti-settings"></i></button></div><span>${Number(a.rate).toLocaleString('it-IT')}% annuo${mo > 0 ? ` · circa ${fmt(mo)} lordi al mese (${fmt(mo * 0.74)} netti)` : ''}</span></div>
+          <div class="cc-title"><div class="sa-name"><b>${esc(a.name)}</b><button class="icon-btn sa-edit" data-sa-edit="${a.id}" aria-label="Impostazioni del conto"><i class="ti ti-settings"></i></button></div><span>${Number(a.rate) > 0 ? `${Number(a.rate).toLocaleString('it-IT')}% annuo${mo > 0 ? ` · circa ${fmt(mo)} lordi al mese (${fmt(mo * 0.74)} netti)` : ''}` : 'Nessun interesse'}</span></div>
           <div class="sa-bal num">${fmt(bal)}</div></div>
         <div class="sa-actions">
           <button class="btn sm" data-sa="${a.id}" data-sa-kind="deposit"><i class="ti ti-arrow-down-left"></i>Versa</button>
@@ -972,6 +974,7 @@ function saAccountSheet(a) {
     <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(a?.name || '')}" placeholder="Trade Republic, Salvadanaio…" required></label>
     <div class="row2"><label class="field"><span>Tasso annuo lordo (%)</span><input type="text" inputmode="decimal" id="r" value="${a ? String(a.rate).replace('.', ',') : ''}" placeholder="2,5"></label>
     ${edit ? '' : '<label class="field"><span>Saldo di oggi (€)</span><input type="text" inputmode="decimal" id="b" placeholder="0,00"></label>'}</div>
+    ${edit ? '' : '<p class="small muted" style="margin:0 0 12px">Il saldo di oggi si aggiunge al fondo risparmi. Se invece stai spostando ora i soldi dal conto corrente, lascialo vuoto e usa Versa.</p>'}
     <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
     $('#saf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
       const row = { name: $('#n', w).value.trim(), rate: parseNum($('#r', w).value) };
@@ -1001,7 +1004,7 @@ function saMoveSheet(a, kind, mv) {
     deposit: 'Soldi spostati dal conto corrente: non è una spesa.',
     withdraw: "Soldi riportati sul conto corrente: non è un'entrata.",
     interest: 'Vengono aggiunti anche alle entrate del mese, in Altre entrate.',
-    adjust: 'Serve ad allineare il saldo a quello reale.',
+    adjust: "Soldi che l'app non conosceva: la cifra conta anche nel fondo risparmi.",
   };
   const shown = mv ? String(kind === 'adjust' ? mv.amount : Math.abs(mv.amount)).replace('.', ',') : '';
   sheet(`<form id="smf"><h3>${titles[kind]} · ${esc(a.name)} ${closeBtn}</h3>
