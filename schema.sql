@@ -266,3 +266,111 @@ as $$
   returning ingest_token;
 $$;
 grant execute on function public.rotate_ingest_token() to authenticated;
+
+-- ---------- Widget iPhone (Scriptable): riepilogo in sola lettura ----------
+-- Il widget chiama widget_summary con un codice suo (widget_token): può solo
+-- leggere i totali, non i singoli movimenti, e non può modificare nulla.
+alter table public.settings add column if not exists widget_token uuid not null default gen_random_uuid();
+
+create or replace function public.widget_summary(p_token text)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  tz constant text := 'Europe/Rome';
+  s public.settings%rowtype;
+  v_tok uuid;
+  v_today date := (now() at time zone tz)::date;
+  v_next_month date := (date_trunc('month', (now() at time zone tz)) + interval '1 month')::date;
+  v_cur text := to_char((now() at time zone tz), 'YYYY-MM');
+  v_prev text := to_char((now() at time zone tz) - interval '1 month', 'YYYY-MM');
+  v_inc numeric; v_exp numeric; v_net numeric; v_adj numeric; v_sav numeric; v_moved numeric; v_fund numeric;
+  v_cc boolean; v_cc_name text; v_lim numeric; v_day int;
+  v_prev_tot numeric := 0; v_cur_tot numeric := 0; v_prev_debit date; v_cur_debit date;
+  v_used numeric := 0; v_next_debit date; v_next_tot numeric := 0;
+  v_n int; v_val numeric; v_cost numeric; v_upd timestamptz; v_stock numeric; v_etf numeric; v_crypto numeric;
+begin
+  v_tok := substring(lower(coalesce(p_token, '')) from '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')::uuid;
+  if v_tok is null then raise exception 'Codice widget mancante' using errcode = '28000'; end if;
+  select * into s from public.settings where widget_token = v_tok;
+  if not found then raise exception 'Codice widget non valido' using errcode = '28000'; end if;
+
+  -- Entrate e uscite del mese in corso
+  select coalesce(sum(amount) filter (where kind = 'income'), 0), coalesce(sum(amount) filter (where kind = 'expense'), 0)
+    into v_inc, v_exp
+  from public.transactions
+  where user_id = s.user_id and to_char(date at time zone tz, 'YYYY-MM') = v_cur;
+
+  -- Fondo risparmi = saldo iniziale + (entrate - uscite) dal mese di partenza + saldi aggiunti dei conti
+  select coalesce(sum(case when kind = 'income' then amount else -amount end), 0) into v_net
+  from public.transactions
+  where user_id = s.user_id
+    and to_char(date at time zone tz, 'YYYY-MM') between coalesce(s.start_month, v_cur) and v_cur;
+  select coalesce(sum(amount), 0),
+         coalesce(sum(amount) filter (where kind = 'adjust'), 0),
+         coalesce(sum(amount) filter (where kind in ('deposit', 'withdraw') and to_char(date at time zone tz, 'YYYY-MM') = v_cur), 0)
+    into v_sav, v_adj, v_moved
+  from public.savings_moves where user_id = s.user_id;
+  v_fund := coalesce(s.savings_start, 0) + v_net + v_adj;
+
+  -- Carta di credito: spese non ancora addebitate (mese scorso e mese in corso)
+  v_cc_name := lower(btrim(coalesce(s.cc_name, '')));
+  v_lim := coalesce(s.cc_limit, 0);
+  v_cc := v_cc_name <> '' and v_lim > 0;
+  if v_cc then
+    v_day := coalesce(s.cc_debit_day, 15);
+    v_prev_debit := make_date(extract(year from v_today)::int, extract(month from v_today)::int,
+      least(v_day, extract(day from (date_trunc('month', v_today) + interval '1 month - 1 day'))::int));
+    v_cur_debit := make_date(extract(year from v_next_month)::int, extract(month from v_next_month)::int,
+      least(v_day, extract(day from (v_next_month + interval '1 month - 1 day'))::int));
+    select coalesce(sum(amount) filter (where to_char(date at time zone tz, 'YYYY-MM') = v_prev), 0),
+           coalesce(sum(amount) filter (where to_char(date at time zone tz, 'YYYY-MM') = v_cur), 0)
+      into v_prev_tot, v_cur_tot
+    from public.transactions
+    where user_id = s.user_id and kind = 'expense' and card is not null and position(v_cc_name in lower(card)) > 0;
+    if v_today < v_prev_debit then v_used := v_used + v_prev_tot; end if;
+    v_used := v_used + v_cur_tot;
+    if v_today < v_prev_debit and v_prev_tot > 0 then
+      v_next_debit := v_prev_debit; v_next_tot := v_prev_tot;
+    else
+      v_next_debit := v_cur_debit; v_next_tot := v_cur_tot;
+    end if;
+  end if;
+
+  -- Investimenti (prezzi dell'ultimo aggiornamento fatto dall'app)
+  select count(*), coalesce(sum(quantity * coalesce(last_price, avg_cost)), 0), coalesce(sum(quantity * avg_cost), 0), max(price_updated_at),
+         coalesce(sum(quantity * coalesce(last_price, avg_cost)) filter (where kind = 'stock'), 0),
+         coalesce(sum(quantity * coalesce(last_price, avg_cost)) filter (where kind = 'etf'), 0),
+         coalesce(sum(quantity * coalesce(last_price, avg_cost)) filter (where kind = 'crypto'), 0)
+    into v_n, v_val, v_cost, v_upd, v_stock, v_etf, v_crypto
+  from public.holdings where user_id = s.user_id;
+
+  return jsonb_build_object(
+    'aggiornato', now(),
+    'mese', v_cur,
+    'entrate', round(v_inc, 2),
+    'uscite', round(v_exp, 2),
+    'quota_pct', coalesce(s.savings_pct, 0),
+    'quota', round(v_inc * coalesce(s.savings_pct, 0) / 100, 2),
+    'spostati', round(v_moved, 2),
+    'fondo', round(v_fund, 2),
+    'conti_risparmio', round(v_sav, 2),
+    'conto', round(v_fund - v_sav + v_used, 2),
+    'conto_netto', round(v_fund - v_sav, 2),
+    'carta', case when v_cc then jsonb_build_object(
+      'nome', btrim(s.cc_name), 'plafond', v_lim, 'usato', round(v_used, 2), 'disponibile', round(v_lim - v_used, 2),
+      'addebito', v_next_debit, 'addebito_importo', round(v_next_tot, 2), 'giorni', v_next_debit - v_today) end,
+    'investimenti', jsonb_build_object(
+      'valore', round(v_val, 2), 'investito', round(v_cost, 2), 'guadagno', round(v_val - v_cost, 2),
+      'guadagno_pct', case when v_cost > 0 then round((v_val - v_cost) / v_cost * 100, 1) else 0 end,
+      'posizioni', v_n, 'prezzi_del', v_upd,
+      'azioni', round(v_stock, 2), 'etf', round(v_etf, 2), 'crypto', round(v_crypto, 2)),
+    'patrimonio', round(v_fund + v_val, 2)
+  );
+end $$;
+
+revoke all on function public.widget_summary(text) from public;
+grant execute on function public.widget_summary(text) to anon, authenticated;
