@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const APP_VERSION = '13 · 7 dic 2026';
+const APP_VERSION = '14 · 25 dic 2026';
 
 /* =========================================================
    Utilità
@@ -118,11 +118,12 @@ function seedDemo() {
   let s = 7; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
   const pick = (a) => a[Math.floor(rnd() * a.length)];
   const cats = [
-    ['Affitto', 'expense', 'home'], ['Spesa', 'expense', 'shopping-cart'], ['Bollette', 'expense', 'bolt'], ['Abbonamenti', 'expense', 'repeat'],
+    ['Casa', 'expense', 'home'], ['Affitto', 'expense', 'key'], ['Spesa', 'expense', 'shopping-cart'], ['Bollette', 'expense', 'bolt'], ['Abbonamenti', 'expense', 'repeat'],
     ['Trasporti', 'expense', 'car'], ['Ristoranti', 'expense', 'tools-kitchen-2'], ['Personali', 'expense', 'user'], ['Salute', 'expense', 'heart'], ['Altro', 'expense', 'dots'],
     ['Stipendio', 'income', 'briefcase'], ['Arbitraggio', 'income', 'arrows-exchange'], ['Altre entrate', 'income', 'plus'],
   ].map(([name, kind, icon], i) => ({ id: uid(), name, kind, icon, sort: i }));
   const C = Object.fromEntries(cats.map((c) => [c.name, c.id]));
+  cats.forEach((c) => { if (c.name === 'Affitto' || c.name === 'Bollette') c.parent_id = C.Casa; });
   const now = new Date(); const cur = todayKey(); const start = addMonths(cur, -5);
   const recurring = [
     ['Affitto', 650, 'Affitto', 1], ['Internet', 27.9, 'Bollette', 10], ['Luce e gas', 78, 'Bollette', 20],
@@ -174,21 +175,32 @@ const state = { settings: {}, categories: [], recurring: [], transactions: [], c
 
 const cat = (id) => state.categories.find((c) => c.id === id);
 const catsOf = (kind) => state.categories.filter((c) => c.kind === kind).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name));
+// Sottocategorie: una categoria può stare dentro un'altra (parent_id), per esempio Affitto e Bollette dentro Casa
+const parentOf = (c) => (c?.parent_id ? cat(c.parent_id) || null : null);
+const topId = (id) => parentOf(cat(id))?.id || id;
+const subsOf = (id) => state.categories.filter((c) => c.parent_id === id).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name));
+const catPath = (c) => (c ? (parentOf(c) ? `${parentOf(c).name} · ${c.name}` : c.name) : '');
+const catsTree = (kind) => catsOf(kind).filter((c) => !parentOf(c)).flatMap((p) => [p, ...subsOf(p.id).filter((x) => x.kind === kind)]);
+const inCat = (t, id) => t.category_id === id || cat(t.category_id)?.parent_id === id;
+const subLabel = (c) => (parentOf(c) ? '\u00a0\u00a0\u21b3 ' : '') + c.name;
 const txOf = (key) => state.transactions.filter((t) => monthKey(t.date) === key);
 
 function monthStats(key) {
   const list = txOf(key);
-  let income = 0, expense = 0; const byCat = {}, incByCat = {};
+  let income = 0, expense = 0; const byCat = {}, byTop = {}, incByCat = {};
   for (const t of list) {
     const a = Number(t.amount) || 0;
     if (t.kind === 'income') { income += a; incByCat[t.category_id || 'none'] = (incByCat[t.category_id || 'none'] || 0) + a; }
-    else { expense += a; byCat[t.category_id || 'none'] = (byCat[t.category_id || 'none'] || 0) + a; }
+    else {
+      expense += a; byCat[t.category_id || 'none'] = (byCat[t.category_id || 'none'] || 0) + a;
+      const k = t.category_id ? topId(t.category_id) : 'none'; byTop[k] = (byTop[k] || 0) + a;
+    }
   }
   const p = Number(state.settings.savings_pct) || 0;
   const quota = income * p / 100;
   const net = income - expense;
   const extra = net - quota;
-  return { list, income, expense, byCat, incByCat, quota, net, extra, saved: net };
+  return { list, income, expense, byCat, byTop, incByCat, quota, net, extra, saved: net };
 }
 
 function savingsHistory() {
@@ -503,12 +515,12 @@ const fmtPct = (p) => (p >= 10 ? Math.round(p).toLocaleString('it-IT') : p < 0.0
 
 function colorSlots() {
   const tot = {};
-  for (const t of state.transactions) if (t.kind === 'expense' && t.category_id) tot[t.category_id] = (tot[t.category_id] || 0) + Number(t.amount);
+  for (const t of state.transactions) if (t.kind === 'expense' && t.category_id) { const k = topId(t.category_id); tot[k] = (tot[k] || 0) + Number(t.amount); }
   const top = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, SLICE_COLORS.length).map(([id]) => id);
   return Object.fromEntries(top.map((id, i) => [id, SLICE_COLORS[i]]));
 }
 
-function catBreakdown(byCat) {
+function catBreakdown(byCat, detail = {}) {
   const entries = Object.entries(byCat).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
   if (!entries.length) return `<div class="empty"><i class="ti ti-receipt-off"></i>Nessun movimento questo mese</div>`;
   const total = entries.reduce((s, [, v]) => s + v, 0);
@@ -555,9 +567,12 @@ function catBreakdown(byCat) {
 
   const rows = entries.map(([id, v]) => {
     const c = cat(id), p = v / total * 100;
+    const parts = subsOf(id).filter((x) => detail[x.id] > 0).map((x) => [x.name, detail[x.id]]);
+    if (parts.length && detail[id] > 0) parts.push(['altro', detail[id]]);
+    const subLine = parts.length ? `<div class="sub-line">${parts.sort((a, b) => b[1] - a[1]).map(([n, x]) => `${esc(n)} ${fmt(x)}`).join(' · ')}</div>` : '';
     return `<button type="button" class="bar-row link-row" data-cat-filter="${esc(id)}" aria-label="${esc(nameOf(id))}: ${fmt(v)}, ${fmtPct(p)}. Vedi i movimenti">
       <div class="ico"><i class="ti ti-${c?.icon || 'question-mark'}"></i></div>
-      <div><div class="name"><span>${esc(nameOf(id))}</span><span class="pct num">${fmtPct(p)}</span></div><div class="track"><div class="fill" style="width:${Math.max(1.5, p)}%;background:${slots[id] || OTHER_COLOR}"></div></div></div>
+      <div><div class="name"><span>${esc(nameOf(id))}</span><span class="pct num">${fmtPct(p)}</span></div><div class="track"><div class="fill" style="width:${Math.max(1.5, p)}%;background:${slots[id] || OTHER_COLOR}"></div></div>${subLine}</div>
       <div class="amt num">${fmt(v)}</div><i class="ti ti-chevron-right row-chev" aria-hidden="true"></i></button>`;
   }).join('');
 
@@ -626,7 +641,7 @@ function viewHome(view) {
     ${investCard(pf)}
   </div>
   <div class="grid two section">
-    <div class="card"><h2>Uscite per categoria</h2>${catBreakdown(m.byCat)}</div>
+    <div class="card"><h2>Uscite per categoria</h2>${catBreakdown(m.byTop, m.byCat)}</div>
     <div class="card"><h2>Ultimi 6 mesi</h2>${trendChart(state.month)}</div>
   </div>
   <div class="card section"><h2>Movimenti recenti <a class="link" href="#/movimenti" id="allTx">Vedi tutti</a></h2>
@@ -666,15 +681,15 @@ function viewTx(view) {
   const m = monthStats(state.month);
   let list = state.filter === 'review' ? state.transactions.filter((t) => t.needs_review) : m.list;
   if (state.filter === 'expense' || state.filter === 'income') list = list.filter((t) => t.kind === state.filter);
-  else if (state.filter.startsWith('cat:')) { const id = state.filter.slice(4); list = list.filter((t) => (id === 'none' ? !t.category_id : t.category_id === id)); }
+  else if (state.filter.startsWith('cat:')) { const id = state.filter.slice(4); list = list.filter((t) => (id === 'none' ? !t.category_id : inCat(t, id))); }
   const q = state.query.trim().toLowerCase();
-  if (q) list = list.filter((t) => `${t.description || ''} ${cat(t.category_id)?.name || ''} ${t.card || ''}`.toLowerCase().includes(q));
+  if (q) list = list.filter((t) => `${t.description || ''} ${catPath(cat(t.category_id))} ${t.card || ''}`.toLowerCase().includes(q));
   list = [...list].sort((a, b) => new Date(b.date) - new Date(a.date));
   const groups = {};
   for (const t of list) (groups[isoDate(t.date)] ||= []).push(t);
-  const opts = [['all', 'Tutti'], ['expense', 'Uscite'], ['income', 'Entrate'], ['review', 'Da classificare'], ['cat:none', 'Senza categoria'], ...state.categories.map((c) => [`cat:${c.id}`, c.name])];
+  const opts = [['all', 'Tutti'], ['expense', 'Uscite'], ['income', 'Entrate'], ['review', 'Da classificare'], ['cat:none', 'Senza categoria'], ...['expense', 'income'].flatMap((k) => catsTree(k)).map((c) => [`cat:${c.id}`, subLabel(c)])];
   const catId = state.filter.startsWith('cat:') ? state.filter.slice(4) : null;
-  const catName = catId ? (catId === 'none' ? 'Senza categoria' : cat(catId)?.name || 'Categoria') : null;
+  const catName = catId ? (catId === 'none' ? 'Senza categoria' : catPath(cat(catId)) || 'Categoria') : null;
   view.innerHTML = `${header('Movimenti', state.filter !== 'review')}
   <div class="toolbar">
     <input type="search" id="q" placeholder="Cerca esercente o categoria" value="${esc(state.query)}">
@@ -869,12 +884,12 @@ function viewSettings(view) {
   <div class="grid two section">
     <div class="card">
       <h2>Categorie <button class="link" id="addC">+ Aggiungi</button></h2>
-      <div class="list">${['expense', 'income'].map((k) => `<div class="day-head">${k === 'expense' ? 'Uscite' : 'Entrate'}</div>` + catsOf(k).map((c) => `<button class="row" data-cat="${c.id}" style="padding:6px 4px"><div class="ico"><i class="ti ti-${c.icon}"></i></div><div class="t1"><span>${esc(c.name)}</span></div><i class="ti ti-chevron-right muted"></i></button>`).join('')).join('')}</div>
+      <div class="list">${['expense', 'income'].map((k) => `<div class="day-head">${k === 'expense' ? 'Uscite' : 'Entrate'}</div>` + catsTree(k).map((c) => `<button class="row" data-cat="${c.id}" style="padding:6px 4px 6px ${parentOf(c) ? 30 : 4}px"><div class="ico"><i class="ti ti-${c.icon}"></i></div><div class="t1"><span>${esc(c.name)}</span>${subsOf(c.id).length ? `<span class="small muted">${subsOf(c.id).length === 1 ? '1 sottocategoria' : subsOf(c.id).length + ' sottocategorie'}</span>` : ''}</div><i class="ti ti-chevron-right muted"></i></button>`).join('')).join('')}</div>
     </div>
     <div class="card">
       <h2>Regole esercenti</h2>
       <p class="small muted" style="margin:-6px 0 8px">Quando un pagamento Apple Pay contiene questo testo, prende la categoria indicata. Si creano anche dalla scheda del movimento.</p>
-      <div class="list">${state.category_rules.map((r) => `<div class="row" style="cursor:default"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'tag'}"></i></div><div><div class="t1"><span>"${esc(r.pattern)}"</span></div><div class="t2">→ ${esc(cat(r.category_id)?.name || '?')}</div></div><button class="icon-btn" data-delrule="${r.id}" aria-label="Elimina regola"><i class="ti ti-trash"></i></button></div>`).join('') || '<div class="empty">Nessuna regola</div>'}</div>
+      <div class="list">${state.category_rules.map((r) => `<div class="row" style="cursor:default"><div class="ico"><i class="ti ti-${cat(r.category_id)?.icon || 'tag'}"></i></div><div><div class="t1"><span>"${esc(r.pattern)}"</span></div><div class="t2">→ ${esc(catPath(cat(r.category_id)) || '?')}</div></div><button class="icon-btn" data-delrule="${r.id}" aria-label="Elimina regola"><i class="ti ti-trash"></i></button></div>`).join('') || '<div class="empty">Nessuna regola</div>'}</div>
       <h2 style="margin-top:20px">Dati</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" id="csv"><i class="ti ti-download"></i>Esporta CSV</button><button class="btn sm danger" id="out"><i class="ti ti-logout"></i>${api.kind === 'demo' ? 'Esci dalla demo' : 'Esci'}</button></div>
       <p class="small muted" style="margin:12px 0 0">Versione app ${APP_VERSION}</p>
@@ -911,7 +926,7 @@ function viewSettings(view) {
 function exportCsv() {
   const rows = [['data', 'tipo', 'importo', 'categoria', 'descrizione', 'carta', 'origine']];
   for (const t of [...state.transactions].sort((a, b) => new Date(a.date) - new Date(b.date)))
-    rows.push([isoDate(t.date), t.kind === 'income' ? 'entrata' : 'uscita', String(t.amount).replace('.', ','), cat(t.category_id)?.name || '', t.description || '', t.card || '', t.source]);
+    rows.push([isoDate(t.date), t.kind === 'income' ? 'entrata' : 'uscita', String(t.amount).replace('.', ','), catPath(cat(t.category_id)), t.description || '', t.card || '', t.source]);
   const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }));
@@ -942,7 +957,7 @@ function txSheet(t) {
   if (ccOn()) payOpts.push([creditValue, 'Carta di credito']);
   if (t?.card && !isCreditName(t.card)) payOpts.push([t.card, t.card]);
   const payNow = t?.card || '';
-  const catGrid = () => catsOf(kind).map((c) => `<button type="button" data-c="${c.id}" class="${c.id === catId ? 'on' : ''}"><i class="ti ti-${c.icon}"></i>${esc(c.name)}</button>`).join('');
+  const catGrid = () => catsTree(kind).map((c) => `<button type="button" data-c="${c.id}" class="${c.id === catId ? 'on' : ''}${parentOf(c) ? ' sub' : ''}"><i class="ti ti-${c.icon}"></i>${esc(c.name)}${parentOf(c) ? `<small>${esc(parentOf(c).name)}</small>` : ''}</button>`).join('');
   sheet(`<form id="tf">
     <h3>${edit ? 'Modifica movimento' : 'Nuovo movimento'} ${closeBtn}</h3>
     <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
@@ -984,7 +999,7 @@ function txSheet(t) {
 
 function recurringSheet(r) {
   const edit = !!r; let kind = r?.kind || 'expense';
-  const opts = () => catsOf(kind).map((c) => `<option value="${c.id}" ${c.id === r?.category_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  const opts = () => catsTree(kind).map((c) => `<option value="${c.id}" ${c.id === r?.category_id ? 'selected' : ''}>${esc(subLabel(c))}</option>`).join('');
   sheet(`<form id="rf"><h3>${edit ? 'Modifica ricorrente' : 'Nuova ricorrente'} ${closeBtn}</h3>
     <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
     <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(r?.name || '')}" placeholder="Affitto, Netflix, Stipendio…" required></label>
@@ -1119,27 +1134,35 @@ function goalSheet(g) {
   });
 }
 
-const ICONS = ['home', 'shopping-cart', 'bolt', 'repeat', 'car', 'tools-kitchen-2', 'user', 'heart', 'dots', 'briefcase', 'arrows-exchange', 'plus', 'coffee', 'gift', 'plane', 'school', 'paw', 'device-gamepad-2', 'shirt', 'gas-station', 'phone', 'wifi', 'building-bank', 'beer', 'baby-carriage', 'tool', 'receipt-tax', 'pill', 'ticket', 'book'];
+const ICONS = ['home', 'shopping-cart', 'bolt', 'repeat', 'car', 'tools-kitchen-2', 'user', 'heart', 'dots', 'briefcase', 'arrows-exchange', 'plus', 'coffee', 'gift', 'plane', 'school', 'paw', 'device-gamepad-2', 'shirt', 'gas-station', 'phone', 'wifi', 'building-bank', 'beer', 'baby-carriage', 'tool', 'receipt-tax', 'pill', 'ticket', 'book', 'key', 'sofa', 'armchair', 'tools'];
 function categorySheet(c) {
-  const edit = !!c; let kind = c?.kind || 'expense'; let icon = c?.icon || 'tag';
+  const edit = !!c; let kind = c?.kind || 'expense'; let icon = c?.icon || 'tag'; let parent = c?.parent_id || '';
+  const hasSubs = edit && subsOf(c.id).length > 0;
   sheet(`<form id="cf"><h3>${edit ? 'Modifica categoria' : 'Nuova categoria'} ${closeBtn}</h3>
     <div class="seg" style="margin-bottom:12px"><button type="button" data-k="expense">Uscita</button><button type="button" data-k="income">Entrata</button></div>
     <label class="field"><span>Nome</span><input type="text" id="n" value="${esc(c?.name || '')}" required></label>
+    <label class="field"><span>Dentro a</span><select id="par" ${hasSubs ? 'disabled' : ''}></select></label>
+    ${hasSubs ? `<p class="small muted" style="margin:-4px 0 12px">Contiene ${subsOf(c.id).map((x) => esc(x.name)).join(', ')}: resta una categoria principale.</p>` : ''}
     <div class="cat-grid" id="ig" style="grid-template-columns:repeat(6,1fr)"></div>
     <div class="actions">${edit ? '<button type="button" class="btn danger" id="del"><i class="ti ti-trash"></i></button>' : ''}<button class="btn primary" type="submit">Salva</button></div></form>`, (w, close) => {
     const draw = () => {
       $$('[data-k]', w).forEach((b) => b.classList.toggle('on', b.dataset.k === kind));
+      const tops = catsOf(kind).filter((p) => !parentOf(p) && p.id !== c?.id);
+      if (!tops.some((p) => p.id === parent)) parent = '';
+      $('#par', w).innerHTML = `<option value="">Nessuna: è una categoria principale</option>` + tops.map((p) => `<option value="${p.id}" ${p.id === parent ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
       $('#ig', w).innerHTML = ICONS.map((i) => `<button type="button" data-i="${i}" class="${i === icon ? 'on' : ''}" aria-label="${i}"><i class="ti ti-${i}"></i></button>`).join('');
       $$('[data-i]', w).forEach((b) => b.onclick = () => { icon = b.dataset.i; draw(); });
     };
     $$('[data-k]', w).forEach((b) => b.onclick = () => { kind = b.dataset.k; draw(); }); draw();
+    $('#par', w).onchange = (e) => { parent = e.target.value; };
     $('#cf', w).onsubmit = (e) => { e.preventDefault(); safely(async () => {
-      const row = { name: $('#n', w).value.trim(), kind, icon };
+      const row = { name: $('#n', w).value.trim(), kind, icon, parent_id: hasSubs ? null : (parent || null) };
       if (edit) Object.assign(c, await api.update('categories', c.id, row)); else state.categories.push(await api.insert('categories', { ...row, sort: 99 }));
       close(); render();
     }); };
-    if (edit) $('#del', w).onclick = () => { if (confirm('Eliminare la categoria? I movimenti resteranno "da classificare".')) safely(async () => {
+    if (edit) $('#del', w).onclick = () => { if (confirm(`Eliminare la categoria? I movimenti resteranno "da classificare".${hasSubs ? ' Le sue sottocategorie diventeranno categorie principali.' : ''}`)) safely(async () => {
       await api.remove('categories', c.id); state.categories = state.categories.filter((x) => x.id !== c.id);
+      state.categories.forEach((x) => { if (x.parent_id === c.id) x.parent_id = null; });
       state.transactions.forEach((t) => { if (t.category_id === c.id) t.category_id = null; });
       state.category_rules = state.category_rules.filter((r) => r.category_id !== c.id);
       close(); render(); }); };

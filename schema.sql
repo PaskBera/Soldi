@@ -374,3 +374,6 @@ end $$;
 
 revoke all on function public.widget_summary(text) from public;
 grant execute on function public.widget_summary(text) to anon, authenticated;
+
+-- ---------- Sottocategorie (es. Affitto e Bollette dentro Casa) ----------
+alter table public.categories add column if not exists parent_id uuid references public.categories(id) on delete set null;
